@@ -228,6 +228,16 @@ export default function App() {
             ),
           }));
         }
+        if (event.type === 'patch') {
+          return patch(thread.id, (t) => ({
+            ...t,
+            items: t.items?.map((i) =>
+              i.type === 'tool' && i.id === event.id
+                ? { ...i, patch: event.patch }
+                : i,
+            ),
+          }));
+        }
         if (event.type === 'context') {
           write('context', {
             ...read('context', {}),

@@ -98,7 +98,8 @@ export type ArchiveChoices = Record<string, true | number>;
 export type Pins = Record<string, number>;
 
 // Read threads untouched since before today are archived unless chosen by hand;
-// unmerged ones only by hand, pinned ones never.
+// unmerged ones only by hand, pinned ones never. A project left with only
+// archived threads keeps its 2 latest auto-archived ones listed.
 export function listThreads(
   threads: Thread[],
   choices: ArchiveChoices,
@@ -106,14 +107,28 @@ export function listThreads(
   activeKey: string | undefined,
 ) {
   const today = new Date().setHours(0, 0, 0, 0);
-  const archived = threads.filter((t) => {
+  const hidden = threads.filter((t) => {
     const state = threadState(t);
     if (t.draft || t.id in pins || (state !== 'read' && state !== 'unmerged'))
       return false;
     return t.id in choices
       ? choices[t.id] === true
-      : state === 'read' && t.updatedAt < today && t.key !== activeKey;
+      : state === 'read' && t.updatedAt < today;
   });
+  const kept = hidden
+    .filter(
+      (t) =>
+        !(t.id in choices) &&
+        threads.every((o) => o.cwd !== t.cwd || o.draft || hidden.includes(o)),
+    )
+    .filter(
+      (t, _, all) =>
+        all.filter((o) => o.cwd === t.cwd && o.updatedAt > t.updatedAt).length <
+        2,
+    );
+  const archived = hidden.filter(
+    (t) => !kept.includes(t) && (t.id in choices || t.key !== activeKey),
+  );
   const listedAt = (t: Thread) =>
     Math.max(t.createdAt, Number(choices[t.id] ?? 0));
   const current = threads

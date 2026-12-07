@@ -11,7 +11,7 @@ import { flushSync } from 'react-dom';
 import type { Image, ModelChoice, ThreadItem } from '../../agent-types';
 import { stateDot, type Thread } from '../../thread';
 import Composer from '../composer/Composer';
-import Item, { Questions, summarize } from './Item';
+import Item, { Diff, editTools, Questions, summarize } from './Item';
 import SubthreadDialog from './SubthreadDialog';
 import Button from '../ui/Button';
 
@@ -158,7 +158,10 @@ export default function ChatThread({
                 if (item.type !== 'tool')
                   return item.type !== 'text' || i > lastTool || afterAgent;
                 afterAgent = item.name === 'Agent' || item.name === 'Task';
-                return item.name === 'AskUserQuestion';
+                return (
+                  item.name === 'AskUserQuestion' ||
+                  editTools.includes(item.name)
+                );
               });
               const hidden = collapsed ? kept.filter((k) => !k).length : 0;
               const open = expanded.includes(t);
@@ -265,6 +268,9 @@ export default function ChatThread({
                     <p className="text-2xs tracking-widest text-mute uppercase">
                       {request.tool}
                     </p>
+                    {editTools.includes(request.tool) && (
+                      <Diff input={request.input} />
+                    )}
                     {title && title !== command && (
                       <p className="text-sm break-words">{title}</p>
                     )}

@@ -28,6 +28,7 @@ import type {
 import type {
   AgentEvent,
   Effort,
+  Hunk,
   Image,
   Model,
   ModelChoice,
@@ -190,8 +191,14 @@ function forward(target: WebContents, runId: string, message: SDKMessage) {
         ? message.message.content[0]
         : undefined;
       const result = message.tool_use_result as
-        | { answers?: Record<string, string> }
+        | { answers?: Record<string, string>; structuredPatch?: Hunk[] }
         | undefined;
+      if (block?.type === 'tool_result' && result?.structuredPatch?.length)
+        send(target, runId, {
+          type: 'patch',
+          id: block.tool_use_id,
+          patch: result.structuredPatch,
+        });
       if (block?.type === 'tool_result' && result?.answers)
         send(target, runId, {
           type: 'answers',
@@ -209,6 +216,33 @@ function forward(target: WebContents, runId: string, message: SDKMessage) {
       });
       break;
   }
+}
+
+// getSessionMessages drops tool results, so edit patches are read from the transcript itself.
+async function savedPatches(sessionId: string) {
+  const root = path.join(userDir(), 'projects');
+  const file = (await readdir(root).catch(() => []))
+    .map((p) => path.join(root, p, `${sessionId}.jsonl`))
+    .find(existsSync);
+  const text = file ? await readFile(file, 'utf8') : '';
+  return new Map(
+    text.split('\n').flatMap((line): [string, Hunk[]][] => {
+      if (!line.includes('"structuredPatch"')) return [];
+      // A live session's last line can be half-written.
+      let entry: {
+        message?: { content?: { tool_use_id?: string }[] };
+        toolUseResult?: { structuredPatch?: Hunk[] };
+      };
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        return [];
+      }
+      const id = entry.message?.content?.[0]?.tool_use_id;
+      const patch = entry.toolUseResult?.structuredPatch;
+      return id && patch?.length ? [[id, patch]] : [];
+    }),
+  );
 }
 
 // Saved sessions keep answers only as the text the model read: "Q1"="A1", "Q2"="A2". ...
@@ -822,6 +856,7 @@ export function registerAgentIpc() {
   ipcMain.handle('threads:load', async (_, sessionId: string, cwd: string) => {
     const { getSessionMessages } = await loadSdk();
     const items: ThreadItem[] = [];
+    const patches = await savedPatches(sessionId);
     // Subagent traffic carries a parent_tool_use_id; only the main conversation is shown.
     for (const m of await getSessionMessages(sessionId, { dir: cwd })) {
       if (m.parent_tool_use_id) continue;
@@ -857,15 +892,16 @@ export function registerAgentIpc() {
             : [],
         );
         for (const b of blocks) {
-          if (b.type !== 'tool_result' || typeof b.content !== 'string')
-            continue;
-          const asked = items.find(
+          if (b.type !== 'tool_result') continue;
+          const tool = items.find(
             (i) => i.type === 'tool' && i.id === b.tool_use_id,
           );
-          if (asked?.type === 'tool' && asked.name === 'AskUserQuestion')
-            asked.input = {
-              ...(asked.input as object),
-              answers: storedAnswers(asked.input, b.content),
+          if (tool?.type !== 'tool') continue;
+          tool.patch = patches.get(tool.id);
+          if (tool.name === 'AskUserQuestion' && typeof b.content === 'string')
+            tool.input = {
+              ...(tool.input as object),
+              answers: storedAnswers(tool.input, b.content),
             };
         }
         if (texts.length || images.length) {

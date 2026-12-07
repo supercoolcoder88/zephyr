@@ -160,6 +160,39 @@ it('loads a transcript into items, restoring answers and hiding injected message
   expect(sdk.getSessionMessages).toHaveBeenCalledWith('sid', { dir: '/proj' });
 });
 
+it('restores edit line numbers from the saved transcript', async () => {
+  const { mkdtemp, mkdir, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const user = await mkdtemp(path.join(tmpdir(), 'zephyr-'));
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = user;
+  await mkdir(path.join(user, 'projects', '-proj'), { recursive: true });
+  const patch = [{ oldStart: 7, newStart: 7, lines: ['-a', '+b'] }];
+  await writeFile(
+    path.join(user, 'projects', '-proj', 'sid.jsonl'),
+    [
+      { type: 'user', message: { content: 'edit it' } },
+      {
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'e' }] },
+        toolUseResult: { structuredPatch: patch },
+      },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join('\n'),
+  );
+  const input = { file_path: '/proj/a.ts', old_string: 'a', new_string: 'b' };
+  sdk.getSessionMessages.mockResolvedValue([
+    message('assistant', [{ type: 'tool_use', id: 'e', name: 'Edit', input }]),
+    message('user', [{ type: 'tool_result', tool_use_id: 'e', content: 'ok' }]),
+  ]);
+  expect(await invoke('threads:load', 'sid', '/proj')).toEqual([
+    { type: 'tool', id: 'e', name: 'Edit', input, patch },
+  ]);
+  process.env.CLAUDE_CONFIG_DIR = prev;
+});
+
 it('deletes a session, treating a missing one as deleted', async () => {
   sdk.deleteSession.mockResolvedValueOnce(undefined);
   await expect(
@@ -471,6 +504,7 @@ describe('agent:send', () => {
     await send(s, 's4', 'go');
     const q = lastQuery();
     const answers = { 'Which?': 'Left, of course' };
+    const patch = [{ oldStart: 4, newStart: 4, lines: ['-a', '+b'] }];
     for (const value of [
       { type: 'system', subtype: 'init', session_id: 'sid' },
       { type: 'system', subtype: 'session_state_changed', state: 'running' },
@@ -522,6 +556,12 @@ describe('agent:send', () => {
         tool_use_result: { questions: [], answers },
       },
       {
+        type: 'user',
+        parent_tool_use_id: null,
+        message: { content: [{ type: 'tool_result', tool_use_id: 'e' }] },
+        tool_use_result: { structuredPatch: patch },
+      },
+      {
         type: 'result',
         subtype: 'success',
         is_error: false,
@@ -530,7 +570,7 @@ describe('agent:send', () => {
       { type: 'system', subtype: 'session_state_changed', state: 'idle' },
     ])
       q.step({ value });
-    await vi.waitFor(() => expect(s.sent).toHaveLength(12));
+    await vi.waitFor(() => expect(s.sent).toHaveLength(13));
     expect(s.sent).toContainEqual(['s4', { type: 'context', percentage: 12 }]);
     expect(
       s.sent.filter(([, e]) => (e as { type: string }).type !== 'context'),
@@ -551,6 +591,7 @@ describe('agent:send', () => {
       ],
       ['s4', { type: 'subthread-end', id: 't', ok: true }],
       ['s4', { type: 'answers', id: 'q', answers }],
+      ['s4', { type: 'patch', id: 'e', patch }],
       ['s4', { type: 'done', ok: true, result: 'ok' }],
       ['s4', { type: 'state', state: 'idle' }],
     ]);

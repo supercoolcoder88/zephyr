@@ -1,7 +1,14 @@
 // Shared between main, preload and renderer. Keep it free of runtime imports.
 export type Output =
   | { type: 'text'; text: string }
-  | { type: 'tool'; id: string; name: string; input: unknown };
+  | { type: 'tool'; id: string; name: string; input: unknown; patch?: Hunk[] };
+
+// A diff hunk from an Edit or Write result, lines prefixed '+', '-' or ' '.
+export interface Hunk {
+  oldStart: number;
+  newStart: number;
+  lines: string[];
+}
 
 // Subthread events are keyed by the tool_use id of the call that spawned the subagent.
 export type AgentEvent =
@@ -21,6 +28,7 @@ export type AgentEvent =
   | { type: 'permission-end'; id: string }
   // The user's answers to the AskUserQuestion call with this tool_use id.
   | { type: 'answers'; id: string; answers: Record<string, string> }
+  | { type: 'patch'; id: string; patch: Hunk[] }
   // Percent of the context window in use after the last turn.
   | { type: 'context'; percentage: number };
 
@@ -57,6 +65,7 @@ export type ThreadItem =
           | 'end'
           | 'context'
           | 'answers'
+          | 'patch'
           | `subthread${string}`
           | `permission${string}`;
       }
@@ -199,6 +208,8 @@ export interface BacklogApi {
 export interface UpdateStatus {
   // Subjects of the commits this build is missing, empty when up to date.
   commits: string[];
+  // Newer Agent SDK version within package.json's range that the update will install.
+  sdk?: string;
   // Set when the last update failed to install.
   error?: string;
 }

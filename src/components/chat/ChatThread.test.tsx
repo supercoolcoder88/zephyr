@@ -363,3 +363,77 @@ it('steps through sent messages with the arrow keys and restores the draft', asy
   await user.keyboard('{ArrowDown}');
   expect(box).toHaveValue('draft');
 });
+
+it('shows edits as numbered diffs under their file, visible once the turn finishes', () => {
+  const lines = (diff: HTMLElement) =>
+    [...diff.querySelectorAll('div > div')].map((l) => l.textContent);
+  renderItems([
+    { type: 'user', text: 'fix it' },
+    { type: 'text', text: 'Looking' },
+    { type: 'tool', id: 't1', name: 'Bash', input: { command: 'ls' } },
+    {
+      type: 'tool',
+      id: 't2',
+      name: 'Edit',
+      input: {
+        file_path: '/proj/a.ts',
+        old_string: 'old line',
+        new_string: 'new line',
+      },
+      patch: [
+        {
+          oldStart: 41,
+          newStart: 41,
+          lines: [' keep', '-old line', '+new line', '+more', ' end'],
+        },
+      ],
+    },
+    {
+      type: 'tool',
+      id: 't3',
+      name: 'Write',
+      input: { file_path: '/proj/b.ts', content: 'one\ntwo\n' },
+    },
+    {
+      type: 'tool',
+      id: 't4',
+      name: 'Edit',
+      input: { file_path: '/proj/c.ts', old_string: 'x', new_string: 'y' },
+    },
+    { type: 'text', text: 'Done' },
+  ]);
+  expect(screen.queryByText('bash')).toBeNull();
+  expect(screen.getByText('/proj/a.ts')).toBeInTheDocument();
+  const [edit, write, unsaved] = screen.getAllByLabelText('Diff');
+  expect(lines(edit)).toEqual([
+    '41 keep',
+    '42-old line',
+    '42+new line',
+    '43+more',
+    '44 end',
+  ]);
+  expect(screen.getByText('-old line').parentElement).toHaveClass(
+    'text-code-red',
+  );
+  expect(screen.getByText('+new line').parentElement).toHaveClass(
+    'text-code-green',
+  );
+  expect(lines(write)).toEqual(['1+one', '2+two']);
+  expect(lines(unsaved)).toEqual(['-x', '+y']);
+});
+
+it('shows the diff of an edit awaiting permission', () => {
+  render(
+    view([{ type: 'user', text: 'go' }], true, [
+      {
+        id: 'r1',
+        toolUseId: 'te',
+        tool: 'Edit',
+        input: { file_path: '/proj/a.ts', old_string: 'a', new_string: 'b' },
+      },
+    ]),
+  );
+  const request = screen.getByRole('group', { name: 'Permission request' });
+  expect(request).toHaveTextContent('-a');
+  expect(request).toHaveTextContent('+b');
+});

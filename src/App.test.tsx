@@ -691,6 +691,23 @@ it('archives threads untouched since before today, except unmerged worktrees', a
   ]);
 });
 
+it("keeps a project's 2 latest threads listed when all would be auto-archived", async () => {
+  const day = 86_400_000;
+  agent.listThreads.mockResolvedValue(
+    [1, 2, 3].map((n) => ({
+      id: `o${n}`,
+      title: `Old ${n}`,
+      createdAt: now - n * day,
+      updatedAt: now - n * day,
+    })),
+  );
+  const user = await open();
+  expect(sidebarTitles()).toEqual(['Old 1', 'Old 2', '[ ARCHIVED 1 ]']);
+
+  await user.click(row(/Old 1/).getByRole('button', { name: 'Archive' }));
+  expect(sidebarTitles()).toEqual(['Old 2', 'Old 3', '[ ARCHIVED 1 ]']);
+});
+
 it('archives a thread by hand and unarchives it to the top, across restarts', async () => {
   agent.listThreads.mockResolvedValue(list);
   let user = await open();
@@ -1295,6 +1312,7 @@ it('opens at most four projects', async () => {
 it('keeps one archive for every project, naming the project under each title', async () => {
   const day = 86_400_000;
   agent.listThreads.mockImplementation(async (cwd: string) => [
+    { id: `${cwd}t`, title: 'Today', createdAt: now - 1, updatedAt: now - 1 },
     {
       id: cwd,
       title: 'Old',
@@ -1307,8 +1325,7 @@ it('keeps one archive for every project, naming the project under each title', a
   await screen.findByRole('button', { name: 'other' });
   await user.keyboard('{Control>}n{/Control}');
   await user.click(screen.getByRole('button', { name: '[ ARCHIVED 2 ]' }));
-  expect(sidebarTitles()).toEqual([
-    'New thread',
+  expect(sidebarTitles().slice(-3)).toEqual([
     '[ HIDE ARCHIVED ]',
     'Oldproj',
     'Oldother',
@@ -1659,6 +1676,16 @@ it('offers an update from settings, reporting failed installs so they can be ret
   await install();
   expect(update.install).toHaveBeenLastCalledWith(expect.any(String));
   expect(screen.getByRole('button', { name: '[ UPDATING ]' })).toBeDisabled();
+});
+
+it('offers an update when only a newer Agent SDK is available', async () => {
+  agent.usage.mockResolvedValue(null);
+  update.check.mockResolvedValue({ commits: [], sdk: '0.3.337' });
+  const user = await open();
+  expect(await screen.findByTitle('Update available')).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(screen.getByRole('button', { name: 'Update' }));
+  expect(screen.getByText('Agent SDK 0.3.337')).toBeInTheDocument();
 });
 
 it('cycles threads with Ctrl+Tab and opens a thread, settings or a workspace from the keyboard', async () => {

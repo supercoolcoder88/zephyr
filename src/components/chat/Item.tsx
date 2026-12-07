@@ -1,9 +1,9 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
-import type { ThreadItem } from '../../agent-types';
+import type { Hunk, ThreadItem } from '../../agent-types';
 import Button from '../ui/Button';
 
 interface Question {
@@ -190,6 +190,92 @@ export function summarize(input: unknown) {
   return summary?.split('\n')[0] ?? JSON.stringify(input);
 }
 
+// Lines shared at the edges of an edit are context; the rest are removed then added.
+function hunk(before: string, after: string, start = 0): Hunk {
+  const a = before ? before.replace(/\n$/, '').split('\n') : [];
+  const b = after.replace(/\n$/, '').split('\n');
+  let s = 0;
+  while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  let e = 0;
+  while (e < a.length - s && e < b.length - s && a.at(-1 - e) === b.at(-1 - e))
+    e++;
+  return {
+    oldStart: start,
+    newStart: start,
+    lines: [
+      ...a.slice(0, s).map((l) => ` ${l}`),
+      ...a.slice(s, a.length - e).map((l) => `-${l}`),
+      ...b.slice(s, b.length - e).map((l) => `+${l}`),
+      ...a.slice(a.length - e).map((l) => ` ${l}`),
+    ],
+  };
+}
+
+const lineColor = { '-': 'text-code-red', '+': 'text-code-green', ' ': '' };
+
+export const editTools = ['Edit', 'MultiEdit', 'Write'];
+
+// Line numbers come from the tool's patch; without one only a new file's are known.
+export function Diff({
+  input,
+  patch,
+  title,
+}: {
+  input: unknown;
+  patch?: Hunk[];
+  title?: ReactNode;
+}) {
+  const { old_string, new_string, edits, content } = (input ?? {}) as {
+    old_string?: string;
+    new_string?: string;
+    edits?: { old_string: string; new_string: string }[];
+    content?: string;
+  };
+  const hunks =
+    patch ??
+    (typeof content === 'string'
+      ? [hunk('', content, 1)]
+      : typeof new_string === 'string'
+        ? [hunk(old_string ?? '', new_string)]
+        : (edits?.map((e) => hunk(e.old_string, e.new_string)) ?? []));
+  if (!hunks.length) return null;
+  return (
+    <div className="border border-code-line bg-code-bg text-2xs text-code-fg">
+      {title}
+      <pre
+        aria-label="Diff"
+        className="max-h-96 divide-y divide-code-line overflow-auto"
+      >
+        {hunks.map((h, i) => {
+          let [old, now] = [h.oldStart, h.newStart];
+          return (
+            <div key={i} className="w-max min-w-full py-1">
+              {h.lines
+                .filter((l) => !l.startsWith('\\'))
+                .map((l, j) => {
+                  const n =
+                    l[0] === '-'
+                      ? old++
+                      : l[0] === '+'
+                        ? now++
+                        : (old++, now++);
+                  return (
+                    <div key={j} className={`flex ${lineColor[l[0] as '-']}`}>
+                      <span className="w-10 shrink-0 pr-3 text-right text-code-punct">
+                        {h.newStart ? n : ''}
+                      </span>
+                      <span className="pr-3">{l}</span>
+                    </div>
+                  );
+                })}
+            </div>
+          );
+        })}
+      </pre>
+    </div>
+  );
+}
+
 export default memo(function Item({
   item,
   live,
@@ -255,6 +341,27 @@ export default memo(function Item({
     case 'tool':
       if (item.name === 'AskUserQuestion')
         return <Questions input={item.input} live={live} />;
+      if (editTools.includes(item.name))
+        return (
+          <div className="pl-3">
+            <Diff
+              input={item.input}
+              patch={item.patch}
+              title={
+                <p className="flex gap-2 border-b border-code-line px-3 py-1">
+                  <span
+                    className={`shrink-0 ${live ? 'text-cyan' : 'text-mute'}`}
+                  >
+                    {item.name.toLowerCase()}
+                  </span>
+                  <span className="min-w-0 truncate">
+                    {summarize(item.input)}
+                  </span>
+                </p>
+              }
+            />
+          </div>
+        );
       return (
         <p className="flex gap-2 border-l border-transparent pl-3 text-2xs text-mute">
           <span className={`shrink-0 ${live ? 'text-cyan' : ''}`}>

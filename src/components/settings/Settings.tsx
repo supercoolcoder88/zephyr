@@ -163,7 +163,11 @@ export default function Settings({
         <nav className="flex w-44 shrink-0 flex-col border-r border-line bg-panel py-2">
           {sections
             .filter(
-              (s) => s !== 'Update' || update.commits.length || update.error,
+              (s) =>
+                s !== 'Update' ||
+                update.commits.length ||
+                update.sdk ||
+                update.error,
             )
             .map((s) => (
               <button
@@ -295,6 +299,7 @@ export default function Settings({
                 {update.commits.map((subject, i) => (
                   <Row key={i} name={subject} />
                 ))}
+                {update.sdk && <Row name={`Agent SDK ${update.sdk}`} />}
                 <Button
                   variant="primary"
                   size="md"

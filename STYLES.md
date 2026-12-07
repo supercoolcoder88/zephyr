@@ -96,6 +96,8 @@ box-shadow:
 
 Fenced code in agent output is highlighted by `rehype-highlight`, the one deliberate exception to monochrome. Each app theme has its own palette: dark uses One Dark, light uses Catppuccin Latte, cyber uses Tokyo Night. The `code-*` tokens are for code blocks only; inline code stays monochrome.
 
+Edit, MultiEdit and Write calls render as a code block headed by the tool name and file path (a pending permission request shows the block without the header): a `code-punct` line-number gutter, removed lines `code-red`, added lines `code-green`, unchanged context in `code-fg`, capped at `max-h-96` and scrolling.
+
 | Token          | Dark      | Light     | Cyber     | Use                                         |
 | -------------- | --------- | --------- | --------- | ------------------------------------------- |
 | `code-bg`      | `#1C2028` | `#E6E9EF` | `#0C1631` | Block background                            |
