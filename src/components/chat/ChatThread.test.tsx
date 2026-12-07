@@ -1,8 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { createRef, useState, type ComponentProps } from 'react';
+import { createRef, Profiler, useState, type ComponentProps } from 'react';
 import { readFileSync } from 'node:fs';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import type { PermissionRequest, ThreadItem } from '../../agent-types';
 import ChatThread from './ChatThread';
 
@@ -436,4 +436,83 @@ it('shows the diff of an edit awaiting permission', () => {
   const request = screen.getByRole('group', { name: 'Permission request' });
   expect(request).toHaveTextContent('-a');
   expect(request).toHaveTextContent('+b');
+});
+
+it('paints the newest turns of a long thread first, then the rest, ending pinned to the bottom', async () => {
+  const user = userEvent.setup();
+  // Content height grows with the turns rendered, so the final scroll needs them all.
+  const height = vi
+    .spyOn(Element.prototype, 'scrollHeight', 'get')
+    .mockImplementation(function (this: Element) {
+      return this.querySelectorAll('p').length * 10;
+    });
+  onTestFinished(() => height.mockRestore());
+  const items: ThreadItem[] = Array.from(
+    { length: 50 },
+    (_, i): ThreadItem[] => [
+      { type: 'user', text: `ask ${i}` },
+      {
+        type: 'tool',
+        id: `t${i}`,
+        name: 'Read',
+        input: { file_path: `f${i}.ts` },
+      },
+      { type: 'text', text: `answer ${i}` },
+    ],
+  ).flat();
+  const asks = () => screen.queryAllByText(/^ask \d+$/).length;
+  const commits: number[] = [];
+  const { container } = render(
+    <Profiler id="thread" onRender={() => commits.push(asks())}>
+      <ChatThread
+        thread={{
+          id: 't1',
+          key: 't1',
+          title: 'Thread',
+          cwd: '/proj',
+          createdAt: 0,
+          updatedAt: 0,
+          items,
+          subthreads: [
+            { id: 't0', title: 'oldest sub', items: [], state: 'done' },
+          ],
+        }}
+        running={false}
+        justFinished={false}
+        onSend={() => undefined}
+        onCancel={() => undefined}
+        onPrompt={() => undefined}
+        onIsolate={() => undefined}
+        onMerge={() => undefined}
+        onResolve={() => undefined}
+        onImages={() => undefined}
+        onAnswer={() => undefined}
+        composer={{ current: null }}
+      />
+    </Profiler>,
+  );
+  expect(commits[0]).toBeGreaterThan(0);
+  expect(commits[0]).toBeLessThan(50);
+  expect(asks()).toBe(50);
+  const scroller = container.querySelector<HTMLElement>('.overflow-y-auto')!;
+  expect(scroller.scrollTop).toBe(scroller.scrollHeight);
+
+  const oldest = screen
+    .getByText('ask 0')
+    .closest<HTMLElement>('.mx-auto > *')!;
+  expect(oldest).toHaveClass('[content-visibility:auto]');
+  await user.click(
+    within(oldest).getByRole('button', {
+      name: '[ SHOW THINKING ]',
+    }),
+  );
+  expect(within(oldest).getByText('f0.ts')).toBeInTheDocument();
+  await user.click(
+    within(oldest).getByRole('button', {
+      name: '[ SUBTHREADS 1 ]',
+    }),
+  );
+  expect(
+    screen.getByRole('button', { name: /oldest sub/ }),
+  ).toBeInTheDocument();
 });

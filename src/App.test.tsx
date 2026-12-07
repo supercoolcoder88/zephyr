@@ -10,6 +10,7 @@ import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactNode, Ref } from 'react';
 import { beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import App from './App';
+import { threadState } from './thread';
 import type {
   AgentEvent,
   BacklogEntry,
@@ -54,6 +55,46 @@ vi.mock('@xterm/xterm', () => ({
     }
   },
 }));
+
+// Records what re-renders, wrapping the real components and thread state unchanged.
+const rendered = vi.hoisted(() => ({
+  items: [] as unknown[],
+  buttons: [] as string[],
+  clear() {
+    this.items.length = 0;
+    this.buttons.length = 0;
+  },
+}));
+vi.mock('./components/chat/Item', async (importActual) => {
+  const actual = await importActual<typeof import('./components/chat/Item')>();
+  const { createElement, memo } = await import('react');
+  return {
+    ...actual,
+    default: memo((props: ComponentProps<typeof actual.default>) => {
+      rendered.items.push(props.item);
+      return createElement(actual.default, props);
+    }),
+  };
+});
+vi.mock('./components/ui/Button', async (importActual) => {
+  const actual = await importActual<typeof import('./components/ui/Button')>();
+  const { createElement } = await import('react');
+  return {
+    default: (props: ComponentProps<typeof actual.default>) => {
+      rendered.buttons.push(String(props.children));
+      return createElement(actual.default, props);
+    },
+  };
+});
+// Sidebar rows read their thread's state once per render.
+vi.mock('./thread', async (importActual) => {
+  const actual = await importActual<typeof import('./thread')>();
+  return { ...actual, threadState: vi.fn(actual.threadState) };
+});
+const rowRenders = (title: string) =>
+  vi.mocked(threadState).mock.calls.filter(([t]) => t.title === title).length;
+const transcriptRenders = () =>
+  rendered.buttons.filter((b) => /THINKING|SUBTHREADS/.test(b)).length;
 
 // jsdom gives every element a zero-size box, so the library's pointer hit-testing
 // would treat every click as a separator drag. The fake panel collapses and
@@ -128,6 +169,7 @@ const agent = {
   usage: vi.fn(),
   onEvent: vi.fn(),
   listThreads: vi.fn(),
+  threadInfo: vi.fn(),
   loadThread: vi.fn(),
   deleteThread: vi.fn(),
   catalog: vi.fn(),
@@ -160,6 +202,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   agent.pickWorkspace.mockResolvedValue('/proj');
   agent.listThreads.mockResolvedValue([]);
+  agent.threadInfo.mockResolvedValue(null);
   agent.loadThread.mockResolvedValue([]);
   agent.deleteThread.mockResolvedValue(undefined);
   agent.paths.mockResolvedValue({});
@@ -445,7 +488,7 @@ it('attaches pasted images, keeps them with a draft and sends them', async () =>
   expect(removeImage()).toBeNull();
 });
 
-it('swaps a draft to its session id and refreshes the list after the run', async () => {
+it('swaps a draft to its session id and refreshes its title after the run', async () => {
   agent.listThreads.mockResolvedValueOnce(list);
   agent.loadThread.mockResolvedValue([{ type: 'text', text: 'old answer' }]);
   const user = await open();
@@ -473,12 +516,15 @@ it('swaps a draft to its session id and refreshes the list after the run', async
   expect(screen.getByText('10% USED')).toBeInTheDocument();
   expect(heading()).toBe('first prompt');
 
-  agent.listThreads.mockResolvedValueOnce([
-    { id: 'sid', title: 'Summarised title', createdAt: now, updatedAt: now },
-    ...list,
-  ]);
+  agent.threadInfo.mockResolvedValueOnce({
+    id: 'sid',
+    title: 'Summarised title',
+    createdAt: now,
+    updatedAt: now,
+  });
   await act(async () => finishRun());
-  expect(agent.listThreads).toHaveBeenCalledTimes(2);
+  expect(agent.threadInfo).toHaveBeenCalledWith('sid', '/proj', undefined);
+  expect(agent.listThreads).toHaveBeenCalledTimes(1);
   expect(sidebarTitles()).toEqual(['Summarised title', 'Newest', 'Older']);
   expect(heading()).toBe('Summarised title');
   expect(screen.getByText('live answer')).toBeInTheDocument();
@@ -529,6 +575,70 @@ it('keeps drafts with text at the top and drops untouched ones', async () => {
   expect(agent.deleteThread).not.toHaveBeenCalled();
   expect(sidebarTitles()).toEqual(['Newest', 'Older']);
   expect(heading()).toBe('Newest');
+});
+
+const turns = (n: number) =>
+  Array.from({ length: n }, (_, i) => [
+    { type: 'user', text: `ask ${i}` },
+    { type: 'tool', id: `t${i}`, name: 'Read', input: { file_path: 'x.ts' } },
+    { type: 'text', text: `answer ${i}` },
+  ]).flat();
+
+it('types without re-rendering the transcript or other threads, keeping the text per thread', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  agent.loadThread.mockImplementation(async (id: string) =>
+    id === 'b' ? turns(3) : [],
+  );
+  const user = await open();
+  await screen.findByText('answer 2');
+  rendered.clear();
+  vi.mocked(threadState).mockClear();
+
+  await user.type(screen.getByPlaceholderText('Ask the agent…'), 'hi');
+  expect(transcriptRenders()).toBe(0);
+  expect(rendered.items).toEqual([]);
+  expect(rowRenders('Older')).toBe(0);
+
+  await user.click(screen.getByRole('button', { name: /Older/ }));
+  await user.click(screen.getByRole('button', { name: /Newest/ }));
+  expect(screen.getByPlaceholderText('Ask the agent…')).toHaveValue('hi');
+});
+
+it('marks a draft once it has text and unmarks it when cleared', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  const user = await open();
+  await user.keyboard('{Control>}n{/Control}');
+  const composer = screen.getByPlaceholderText('Ask the agent…');
+  await user.type(composer, '  ');
+  expect(row(/New thread/).getByLabelText('read')).toBeInTheDocument();
+  await user.type(composer, 'x');
+  expect(row(/New thread/).getByLabelText('draft')).toBeInTheDocument();
+  await user.clear(composer);
+  expect(row(/New thread/).getByLabelText('read')).toBeInTheDocument();
+});
+
+it('renders a streamed item without re-rendering earlier items, other threads or the composer', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  agent.loadThread.mockImplementation(async (id: string) =>
+    id === 'b' ? turns(2) : [],
+  );
+  const user = await open();
+  await screen.findByText('answer 1');
+  await sendPrompt(user, 'go');
+  act(() => emit({ type: 'text', text: 'working' }));
+  rendered.clear();
+  vi.mocked(threadState).mockClear();
+
+  act(() => emit({ type: 'text', text: 'streamed' }));
+  expect(screen.getByText('streamed')).toBeInTheDocument();
+  // The previous item only re-renders to stop being the live one.
+  expect(rendered.items).toEqual([
+    { type: 'text', text: 'working' },
+    { type: 'text', text: 'streamed' },
+  ]);
+  expect(rowRenders('Older')).toBe(0);
+  expect(rowRenders('Newest')).toBeGreaterThan(0);
+  expect(rendered.buttons).not.toContain('[ SEND ]');
 });
 
 it('deletes threads after confirmation, moving to the next one or a fresh draft', async () => {
@@ -1165,6 +1275,7 @@ it.each([
   'keeps running and asking after a result until the session %s',
   async (_, event) => {
     await running();
+    act(() => emit({ type: 'session', sessionId: 'sid' }));
     const working = () => screen.queryByRole('status', { name: 'Working' });
     const stop = () => screen.queryByRole('button', { name: '[ STOP ]' });
     act(() => emit({ type: 'done', ok: true, result: 'ok' }));
@@ -1172,7 +1283,7 @@ it.each([
     expect(stop()).toBeInTheDocument();
     act(() => emit({ type: 'state', state: 'running' }));
     expect(working()).toBeInTheDocument();
-    expect(agent.listThreads).toHaveBeenCalledTimes(1);
+    expect(agent.threadInfo).not.toHaveBeenCalled();
 
     act(() => permission('r1'));
     act(() => permission('r2', 'Read', { file_path: '/x' }));
@@ -1192,7 +1303,7 @@ it.each([
     expect(permissionCards()).toHaveLength(0);
     expect(working()).toBeNull();
     expect(stop()).toBeNull();
-    expect(agent.listThreads).toHaveBeenCalledTimes(2);
+    expect(agent.threadInfo).toHaveBeenCalledTimes(1);
   },
 );
 

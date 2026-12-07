@@ -10,7 +10,7 @@ import {
   Settings as SettingsIcon,
   X,
 } from 'lucide-react';
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { memo, useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { Permission, UpdateStatus } from '../../agent-types';
 import {
   busy,
@@ -123,106 +123,21 @@ export default function Sidebar({
     return () => window.removeEventListener('keydown', listener);
   }, []);
 
-  function row(thread: Thread, isArchived = false) {
-    const active = thread.id === activeId;
-    const confirming = confirmId === thread.id;
-    const isPinned = thread.id in pinned;
-    return (
-      <div
-        key={thread.key}
-        onMouseLeave={() => setConfirmId(undefined)}
-        onKeyDown={(e) => e.key === 'Escape' && setConfirmId(undefined)}
-        onBlur={(e) =>
-          !e.currentTarget.contains(e.relatedTarget) && setConfirmId(undefined)
-        }
-        className={`group relative flex items-center transition-colors duration-150 ease-mech ${
-          active ? 'bg-paper text-void' : 'text-ink hover:bg-line'
-        }`}
-      >
-        <button
-          type="button"
-          aria-current={active ? 'page' : undefined}
-          onClick={() => onSelect(thread.id)}
-          className="flex min-w-0 flex-1 items-center gap-2 px-4 py-2 text-left text-sm"
-        >
-          <span
-            aria-label={threadState(thread)}
-            className={`mx-1 size-1.5 shrink-0 ${stateDot[threadState(thread)]}`}
-          />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate">{thread.title}</span>
-            {isArchived && (
-              <span
-                className={`block truncate text-2xs ${active ? 'text-void/50' : 'text-mute'}`}
-              >
-                {projectName(thread.cwd)}
-              </span>
-            )}
-          </span>
-          {isPinned && (
-            <Pin
-              {...icon}
-              role="img"
-              aria-label="Pinned"
-              className={`shrink-0 ${active ? 'text-void/50' : 'text-mute'}`}
-            />
-          )}
-          {thread.worktree && (
-            <span
-              title={thread.branch}
-              className={`shrink-0 ${active ? 'text-void/50' : 'text-mute'}`}
-            >
-              <GitBranch
-                {...icon}
-                role="img"
-                aria-label={thread.branch ?? 'Worktree'}
-              />
-            </span>
-          )}
-        </button>
-        {!busy(thread) && (
-          <span
-            className={`absolute inset-y-0 right-0 flex items-center gap-1 bg-inherit pr-4 pl-3 transition-opacity duration-150 ease-mech ${
-              confirming
-                ? 'text-alert'
-                : `opacity-0 group-hover:opacity-100 group-has-focus-visible:opacity-100 ${active ? 'text-void/50' : 'text-mute'}`
-            }`}
-          >
-            {!confirming && !thread.draft && !isArchived && (
-              <button
-                type="button"
-                aria-label={isPinned ? 'Unpin' : 'Pin'}
-                onClick={() => onPin(thread.id, !isPinned)}
-                className={`grid size-5 place-items-center transition-colors duration-150 ease-mech ${active ? 'hover:text-void' : 'hover:text-ink'}`}
-              >
-                {isPinned ? <PinOff {...icon} /> : <Pin {...icon} />}
-              </button>
-            )}
-            {!confirming && !thread.draft && (
-              <button
-                type="button"
-                aria-label={isArchived ? 'Unarchive' : 'Archive'}
-                onClick={() => onArchive(thread.id, !isArchived)}
-                className={`grid size-5 place-items-center transition-colors duration-150 ease-mech ${active ? 'hover:text-void' : 'hover:text-ink'}`}
-              >
-                {isArchived ? <ArrowUp {...icon} /> : <ArrowDown {...icon} />}
-              </button>
-            )}
-            <button
-              type="button"
-              aria-label={confirming ? undefined : 'Delete'}
-              onClick={() =>
-                confirming ? onDelete(thread.id) : setConfirmId(thread.id)
-              }
-              className="grid h-5 min-w-5 place-items-center text-2xs tracking-widest transition-colors duration-150 ease-mech hover:text-alert"
-            >
-              {confirming ? '[ CONFIRM ]' : <X {...icon} />}
-            </button>
-          </span>
-        )}
-      </div>
-    );
-  }
+  const row = (thread: Thread, isArchived = false) => (
+    <Row
+      key={thread.key}
+      thread={thread}
+      active={thread.id === activeId}
+      confirming={confirmId === thread.id}
+      isPinned={thread.id in pinned}
+      isArchived={isArchived}
+      onSelect={onSelect}
+      onPin={onPin}
+      onArchive={onArchive}
+      onDelete={onDelete}
+      onConfirm={setConfirmId}
+    />
+  );
 
   return (
     <aside className="flex min-w-0 flex-1 flex-col bg-panel">
@@ -328,3 +243,125 @@ export default function Sidebar({
     </aside>
   );
 }
+
+interface RowProps {
+  thread: Thread;
+  active: boolean;
+  confirming: boolean;
+  isPinned: boolean;
+  isArchived: boolean;
+  onSelect(id: string): void;
+  onPin(id: string, value: boolean): void;
+  onArchive(id: string, value: boolean): void;
+  onDelete(id: string): void;
+  onConfirm(id: string | undefined): void;
+}
+
+// Memoised so a change to one thread re-renders only its own row.
+const Row = memo(function Row({
+  thread,
+  active,
+  confirming,
+  isPinned,
+  isArchived,
+  onSelect,
+  onPin,
+  onArchive,
+  onDelete,
+  onConfirm,
+}: RowProps) {
+  return (
+    <div
+      onMouseLeave={() => onConfirm(undefined)}
+      onKeyDown={(e) => e.key === 'Escape' && onConfirm(undefined)}
+      onBlur={(e) =>
+        !e.currentTarget.contains(e.relatedTarget) && onConfirm(undefined)
+      }
+      className={`group relative flex items-center transition-colors duration-150 ease-mech ${
+        active ? 'bg-paper text-void' : 'text-ink hover:bg-line'
+      }`}
+    >
+      <button
+        type="button"
+        aria-current={active ? 'page' : undefined}
+        onClick={() => onSelect(thread.id)}
+        className="flex min-w-0 flex-1 items-center gap-2 px-4 py-2 text-left text-sm"
+      >
+        <span
+          aria-label={threadState(thread)}
+          className={`mx-1 size-1.5 shrink-0 ${stateDot[threadState(thread)]}`}
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{thread.title}</span>
+          {isArchived && (
+            <span
+              className={`block truncate text-2xs ${active ? 'text-void/50' : 'text-mute'}`}
+            >
+              {projectName(thread.cwd)}
+            </span>
+          )}
+        </span>
+        {isPinned && (
+          <Pin
+            {...icon}
+            role="img"
+            aria-label="Pinned"
+            className={`shrink-0 ${active ? 'text-void/50' : 'text-mute'}`}
+          />
+        )}
+        {thread.worktree && (
+          <span
+            title={thread.branch}
+            className={`shrink-0 ${active ? 'text-void/50' : 'text-mute'}`}
+          >
+            <GitBranch
+              {...icon}
+              role="img"
+              aria-label={thread.branch ?? 'Worktree'}
+            />
+          </span>
+        )}
+      </button>
+      {!busy(thread) && (
+        <span
+          className={`absolute inset-y-0 right-0 flex items-center gap-1 bg-inherit pr-4 pl-3 transition-opacity duration-150 ease-mech ${
+            confirming
+              ? 'text-alert'
+              : `opacity-0 group-hover:opacity-100 group-has-focus-visible:opacity-100 ${active ? 'text-void/50' : 'text-mute'}`
+          }`}
+        >
+          {!confirming && !thread.draft && !isArchived && (
+            <button
+              type="button"
+              aria-label={isPinned ? 'Unpin' : 'Pin'}
+              onClick={() => onPin(thread.id, !isPinned)}
+              className={`grid size-5 place-items-center transition-colors duration-150 ease-mech ${active ? 'hover:text-void' : 'hover:text-ink'}`}
+            >
+              {isPinned ? <PinOff {...icon} /> : <Pin {...icon} />}
+            </button>
+          )}
+          {!confirming && !thread.draft && (
+            <button
+              type="button"
+              aria-label={isArchived ? 'Unarchive' : 'Archive'}
+              onClick={() => onArchive(thread.id, !isArchived)}
+              className={`grid size-5 place-items-center transition-colors duration-150 ease-mech ${active ? 'hover:text-void' : 'hover:text-ink'}`}
+            >
+              {isArchived ? <ArrowUp {...icon} /> : <ArrowDown {...icon} />}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={confirming ? undefined : 'Delete'}
+            onClick={() =>
+              confirming ? onDelete(thread.id) : onConfirm(thread.id)
+            }
+            className="grid h-5 min-w-5 place-items-center text-2xs tracking-widest transition-colors duration-150 ease-mech hover:text-alert"
+          >
+            {confirming ? '[ CONFIRM ]' : <X {...icon} />}
+          </button>
+        </span>
+      )}
+    </div>
+  );
+});

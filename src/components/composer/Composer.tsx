@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useId,
   useLayoutEffect,
@@ -74,7 +75,7 @@ interface Props {
   composer: RefObject<HTMLTextAreaElement | null>;
 }
 
-export default function Composer({
+export default memo(function Composer({
   cwd,
   isolated,
   locked,
@@ -492,4 +493,4 @@ export default function Composer({
       </div>
     </form>
   );
-}
+});

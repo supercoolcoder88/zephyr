@@ -18,11 +18,16 @@ const run = (cmd: string, args: string[], timeout = 15000) =>
     timeout,
   }).then((r) => r.stdout.trim());
 const git = (...args: string[]) => run('git', args);
-// npm outdated exits 1 when something is outdated, so its JSON comes back on the error.
+// Newest SDK release within the range in package.json.
 const sdkWanted = () =>
-  run('npm', ['outdated', sdk, '--json'])
-    .catch((e: { stdout?: string }) => e.stdout ?? '{}')
-    .then((out) => (JSON.parse(out || '{}')[sdk]?.wanted as string) ?? '')
+  readFile(path.join(source ?? '', 'package.json'), 'utf8')
+    .then((json) =>
+      run('bun', [
+        'info',
+        `${sdk}@${JSON.parse(json).dependencies[sdk]}`,
+        'version',
+      ]),
+    )
     .catch(() => '');
 const sdkBundled = () =>
   readFile(
@@ -67,11 +72,11 @@ export function registerUpdateIpc() {
   ipcMain.handle('update:install', async (_e, workspace: string) => {
     try {
       if ((await upstream()) && (await git('rev-list', 'HEAD..@{u}'))) {
-        // Drops lockfile edits from earlier SDK updates so they can't block the pull.
-        await git('checkout', '--', 'package-lock.json');
+        // Drops edits from earlier SDK updates so they can't block the pull.
+        await git('checkout', '--', 'package.json', 'bun.lock');
         await git('pull', '--ff-only', '--quiet');
       }
-      await run('npm', ['update', sdk], 120000);
+      await run('bun', ['update', sdk], 120000);
     } catch (e) {
       return (e as { stderr?: string }).stderr?.trim() || String(e);
     }

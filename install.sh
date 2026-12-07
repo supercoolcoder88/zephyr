@@ -7,16 +7,16 @@ dest="$HOME/.local/opt/zephyr"
 bin="$HOME/.local/bin"
 log() { echo "==> $*"; }
 
-command -v npm >/dev/null || { echo "Node.js is required" >&2; exit 1; }
+command -v bun >/dev/null || { echo "Bun is required, see https://bun.sh" >&2; exit 1; }
 if pgrep -f "$dest/zephyr" >/dev/null; then
   echo "zephyr is running, close it first." >&2
   exit 1
 fi
 
 log "Installing dependencies"
-npm install
+bun install
 log "Packaging app"
-npm run package
+bun run package
 log "Copying build to $dest"
 mkdir -p "$(dirname "$dest")" "$bin"
 # Copy beside the old build first so a failed copy leaves it runnable.

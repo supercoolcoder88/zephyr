@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+} from 'react';
 import { flushSync } from 'react-dom';
 import {
   Group,
@@ -58,6 +65,13 @@ function merge(mine: Thread[], cwd: string, list: Listed): Thread[] {
       };
     }),
   ];
+}
+
+// A fixed identity for handlers passed to memoised children, calling the latest render's version.
+function useHandler<A extends unknown[], R>(fn: (...args: A) => R) {
+  const latest = useRef(fn);
+  latest.current = fn;
+  return useCallback((...args: A) => latest.current(...args), []);
 }
 
 export default function App() {
@@ -140,16 +154,14 @@ export default function App() {
       ),
     }));
     setFinishedKey(thread.key);
-    const { cwd } = thread;
-    const list = await window.agent.listThreads(cwd);
-    setThreads((prev) => [
-      ...prev.filter((t) => t.cwd !== cwd),
-      ...merge(
-        prev.filter((t) => t.cwd === cwd),
-        cwd,
-        list,
-      ),
-    ]);
+    // A draft whose run never started a session has nothing saved to refresh from.
+    const { id, cwd, worktree, draft } = thread;
+    if (draft) return;
+    const row = await window.agent.threadInfo(id, cwd, worktree);
+    if (row)
+      setThreads((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, ...row } : t)),
+      );
   }
 
   useEffect(
@@ -290,10 +302,17 @@ export default function App() {
     [],
   );
 
-  const visible = threads
-    .filter((t) => projects.includes(t.cwd))
-    .toSorted((a, b) => b.createdAt - a.createdAt);
-  const { current, archived } = listThreads(visible, choices, pins, activeKey);
+  const visible = useMemo(
+    () =>
+      threads
+        .filter((t) => projects.includes(t.cwd))
+        .toSorted((a, b) => b.createdAt - a.createdAt),
+    [threads, projects],
+  );
+  const { current, archived } = useMemo(
+    () => listThreads(visible, choices, pins, activeKey),
+    [visible, choices, pins, activeKey],
+  );
   const active =
     visible.find((t) => t.key === activeKey) ?? current[0] ?? visible[0];
   // Async work like a merge finishes after the render that started it.
@@ -615,6 +634,43 @@ export default function App() {
     });
   }, []);
 
+  const onSelect = useHandler((id: string) =>
+    select(visible.find((t) => t.id === id)!),
+  );
+  const onArchive = useHandler((id: string, value: boolean) => {
+    choose(id, value || Date.now());
+    if (value) pin(id, false);
+  });
+  const onPin = useHandler(pin);
+  const onDelete = useHandler(remove);
+  const onSend = useHandler(send);
+  const onPrompt = useHandler((prompt: string) =>
+    patch(active!.id, (t) => ({ ...t, prompt })),
+  );
+  const onMerge = useHandler(() => mergeWorktree(active!));
+  const onResolve = useHandler(() => resolveConflict(active!));
+  const onIsolate = useHandler((isolated: boolean) =>
+    patch(active!.id, (t) => ({ ...t, isolated: isolated || undefined })),
+  );
+  const onImages = useHandler((update: (images: Image[]) => Image[]) =>
+    patch(active!.id, (t) => ({ ...t, images: update(t.images ?? []) })),
+  );
+  const onCancel = useHandler(() => {
+    const { run } = active!;
+    if (!run) return;
+    if (busy(active!)) phase(run.id, 'stopping');
+    patch(active!.id, (t) => ({ ...t, queued: undefined }));
+    window.agent.interrupt(run.id).catch(report(active!.id));
+  });
+  const onAnswer = useHandler(
+    (id: string, allow: boolean, answers?: Record<string, string>) => {
+      dropPermission(active!.id, id);
+      window.agent
+        .answerPermission(active!.run!.id, id, allow, answers)
+        .catch(report(active!.id));
+    },
+  );
+
   // Blank until saved projects load, so the open folder screen doesn't flash.
   if (!active && !booted) return <main className="h-screen bg-void" />;
 
@@ -666,16 +722,13 @@ export default function App() {
             onCloseProject={closeProject}
             current={current}
             archived={archived}
-            onArchive={(id, value) => {
-              choose(id, value || Date.now());
-              if (value) pin(id, false);
-            }}
+            onArchive={onArchive}
             pinned={pins}
-            onPin={pin}
+            onPin={onPin}
             activeId={active.id}
-            onSelect={(id) => select(visible.find((t) => t.id === id)!)}
+            onSelect={onSelect}
             onNew={(cwd) => create(undefined, cwd)}
-            onDelete={remove}
+            onDelete={onDelete}
             error={error}
             permission={permission}
             onPermission={(next) => {
@@ -754,37 +807,14 @@ export default function App() {
                 thread={active}
                 running={busy(active)}
                 justFinished={finishedKey === active.key}
-                onSend={send}
-                onPrompt={(prompt) =>
-                  patch(active.id, (t) => ({ ...t, prompt }))
-                }
-                onMerge={() => mergeWorktree(active)}
-                onResolve={() => resolveConflict(active)}
-                onIsolate={(isolated) =>
-                  patch(active.id, (t) => ({
-                    ...t,
-                    isolated: isolated || undefined,
-                  }))
-                }
-                onImages={(update) =>
-                  patch(active.id, (t) => ({
-                    ...t,
-                    images: update(t.images ?? []),
-                  }))
-                }
-                onCancel={() => {
-                  const { run } = active;
-                  if (!run) return;
-                  if (busy(active)) phase(run.id, 'stopping');
-                  patch(active.id, (t) => ({ ...t, queued: undefined }));
-                  window.agent.interrupt(run.id).catch(report(active.id));
-                }}
-                onAnswer={(id, allow, answers) => {
-                  dropPermission(active.id, id);
-                  window.agent
-                    .answerPermission(active.run!.id, id, allow, answers)
-                    .catch(report(active.id));
-                }}
+                onSend={onSend}
+                onPrompt={onPrompt}
+                onMerge={onMerge}
+                onResolve={onResolve}
+                onIsolate={onIsolate}
+                onImages={onImages}
+                onCancel={onCancel}
+                onAnswer={onAnswer}
                 composer={composer}
               />
             </div>

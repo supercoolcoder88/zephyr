@@ -8,6 +8,7 @@ import {
 import { execFile } from 'node:child_process';
 import { existsSync, watch } from 'node:fs';
 import {
+  access,
   cp,
   mkdir,
   readdir,
@@ -19,11 +20,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
+  CanUseTool,
   Options,
   Query,
   SDKAssistantMessage,
   SDKMessage,
+  SDKSessionInfo,
   SDKUserMessage,
+  SpareProcess,
 } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AgentEvent,
@@ -85,7 +89,7 @@ function packagedClaudeBinary() {
   );
 }
 
-function options(cwd: string): Options {
+function options(cwd?: string): Options {
   return {
     pathToClaudeCodeExecutable: packagedClaudeBinary(),
     cwd,
@@ -98,6 +102,47 @@ function options(cwd: string): Options {
     allowDangerouslySkipPermissions: true,
     extraArgs: { 'replay-user-messages': null },
   };
+}
+
+const env = () => ({
+  ...process.env,
+  CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+});
+
+// One parked CLI for the next new thread (each holds ~250 MB); null once used or exited, so the next new thread replaces it.
+let spare:
+  | { process?: SpareProcess; canUseTool?: CanUseTool }
+  | null
+  | undefined;
+
+// Called at app launch so the first new thread skips CLI start-up.
+export async function prewarmSpare() {
+  const current: NonNullable<typeof spare> = {};
+  spare = current;
+  try {
+    const { prewarm } = await loadSdk();
+    current.process = await prewarm({
+      options: {
+        ...options(),
+        // canUseTool is fixed at prewarm, so it hands off to the thread that claims the spare.
+        canUseTool: (...args) => current.canUseTool!(...args),
+        env: env(),
+      },
+    });
+  } catch (err) {
+    console.error('Could not prewarm a Claude Code process:', err);
+    if (spare === current) spare = undefined;
+    return;
+  }
+  if (spare !== current) return current.process.close();
+  current.process.exited.then(() => {
+    if (spare === current) spare = null;
+  });
+}
+
+export function closeSpare() {
+  spare?.process?.close();
+  spare = undefined;
 }
 
 const IDLE_MS = 10 * 60_000;
@@ -218,12 +263,27 @@ function forward(target: WebContents, runId: string, message: SDKMessage) {
   }
 }
 
-// getSessionMessages drops tool results, so edit patches are read from the transcript itself.
-async function savedPatches(sessionId: string) {
+const exists = (file: string) =>
+  access(file).then(
+    () => true,
+    () => false,
+  );
+
+// Claude Code names a project's folder after its path; the others are only searched when that misses.
+async function transcriptPath(sessionId: string, cwd: string) {
   const root = path.join(userDir(), 'projects');
-  const file = (await readdir(root).catch(() => []))
-    .map((p) => path.join(root, p, `${sessionId}.jsonl`))
-    .find(existsSync);
+  const name = `${sessionId}.jsonl`;
+  const direct = path.join(root, cwd.replace(/[^a-zA-Z0-9]/g, '-'), name);
+  if (await exists(direct)) return direct;
+  for (const dir of await readdir(root).catch(() => [])) {
+    const file = path.join(root, dir, name);
+    if (await exists(file)) return file;
+  }
+}
+
+// getSessionMessages drops tool results, so edit patches are read from the transcript itself.
+async function savedPatches(sessionId: string, cwd: string) {
+  const file = await transcriptPath(sessionId, cwd);
   const text = file ? await readFile(file, 'utf8') : '';
   return new Map(
     text.split('\n').flatMap((line): [string, Hunk[]][] => {
@@ -433,10 +493,47 @@ async function cliCatalog() {
   }
 }
 
-let catalog: ReturnType<typeof cliCatalog> | undefined;
-// Called at app launch so models are ready before the first composer asks.
+type Catalog = Awaited<ReturnType<typeof cliCatalog>>;
+const CATALOG_REFRESH_MS = 60_000;
+const catalogFile = () => path.join(app.getPath('userData'), 'catalog.json');
+
+async function probeCatalog() {
+  const fresh = await cliCatalog();
+  await writeFile(catalogFile(), JSON.stringify(fresh)).catch((err) =>
+    console.error('Could not save the model list:', err),
+  );
+  return fresh;
+}
+
+async function savedCatalog(): Promise<Catalog | undefined> {
+  try {
+    return JSON.parse(await readFile(catalogFile(), 'utf8'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      console.error('Could not read the saved model list:', err);
+  }
+}
+
+function refreshCatalog(saved: Catalog) {
+  probeCatalog().then(
+    (fresh) => {
+      catalog = Promise.resolve(fresh);
+      if (JSON.stringify(fresh) !== JSON.stringify(saved))
+        watchedSkills.forEach(notifyCatalog);
+    },
+    (err) => console.error('Could not refresh the model list:', err),
+  );
+}
+
+let catalog: Promise<Catalog> | undefined;
+// Called at app launch; a catalog saved by an earlier run is served at once and re-probed after start-up settles.
 export const loadCatalog = () =>
-  (catalog ??= cliCatalog().catch((err) => {
+  (catalog ??= (async () => {
+    const saved = await savedCatalog();
+    if (!saved) return probeCatalog();
+    setTimeout(() => refreshCatalog(saved), CATALOG_REFRESH_MS);
+    return saved;
+  })().catch((err) => {
     catalog = undefined;
     throw err;
   }));
@@ -470,6 +567,17 @@ async function refreshUsage(q: Query) {
       )
     : null;
 }
+
+const threadRow = (s: SDKSessionInfo, cwd: string) => ({
+  id: s.sessionId,
+  title: (s.customTitle || s.summary || s.firstPrompt || 'Untitled')
+    .trim()
+    .slice(0, 48),
+  createdAt: s.createdAt ?? s.lastModified,
+  updatedAt: s.lastModified,
+  // Sessions of the repo's git worktrees are listed with the workspace.
+  ...(s.cwd && s.cwd !== cwd && { worktree: s.cwd, branch: s.gitBranch }),
+});
 
 export function registerAgentIpc() {
   ipcMain.handle(
@@ -535,57 +643,100 @@ export function registerAgentIpc() {
       let closed = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const answers = new Map<string, Answer>();
-      const q = query({
-        prompt: (async function* () {
-          while (!closed) {
-            const next = pending.shift();
-            if (next) yield next;
-            else await new Promise<void>((r) => (wake = r));
-          }
-        })(),
-        options: {
-          ...options(cwd),
-          resume,
-          model,
-          effort,
-          permissionMode: permission,
-          canUseTool: (tool, input, { signal, requestId, title, toolUseID }) =>
-            new Promise((resolve) => {
-              session.busy();
-              answers.set(requestId, (allow, given) => {
-                if (!answers.delete(requestId)) return;
-                send(target, runId, { type: 'permission-end', id: requestId });
-                resolve(
-                  allow
-                    ? {
-                        behavior: 'allow',
-                        updatedInput: given
-                          ? { ...input, answers: given }
-                          : input,
-                      }
-                    : {
-                        behavior: 'deny',
-                        message: 'The user denied this tool call.',
-                      },
-                );
-              });
-              signal.addEventListener('abort', () =>
-                answers.get(requestId)?.(false),
-              );
-              send(target, runId, {
-                type: 'permission',
-                request: {
-                  id: requestId,
-                  tool,
-                  input,
-                  title,
-                  toolUseId: toolUseID,
-                },
-              });
-            }),
-          env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
+      const input = async function* () {
+        while (!closed) {
+          const next = pending.shift();
+          if (next) yield next;
+          else await new Promise<void>((r) => (wake = r));
+        }
+      };
+      const canUseTool: CanUseTool = (
+        tool,
+        input,
+        { signal, requestId, title, toolUseID },
+      ) =>
+        new Promise((resolve) => {
+          session.busy();
+          answers.set(requestId, (allow, given) => {
+            if (!answers.delete(requestId)) return;
+            send(target, runId, { type: 'permission-end', id: requestId });
+            resolve(
+              allow
+                ? {
+                    behavior: 'allow',
+                    updatedInput: given ? { ...input, answers: given } : input,
+                  }
+                : {
+                    behavior: 'deny',
+                    message: 'The user denied this tool call.',
+                  },
+            );
+          });
+          signal.addEventListener('abort', () =>
+            answers.get(requestId)?.(false),
+          );
+          send(target, runId, {
+            type: 'permission',
+            request: {
+              id: requestId,
+              tool,
+              input,
+              title,
+              toolUseId: toolUseID,
+            },
+          });
+        });
+      const cold = (choice: {
+        model: string;
+        effort?: Effort;
+        permission: Permission;
+      }) =>
+        query({
+          prompt: input(),
+          options: {
+            ...options(cwd),
+            resume,
+            model: choice.model,
+            effort: choice.effort,
+            permissionMode: choice.permission,
+            canUseTool,
+            env: env(),
+          },
+        });
+      const warm = resume ? undefined : spare;
+      // Resolves false when the spare refused the thread; its prompt never ran, so the thread starts cold.
+      let claimed = warm?.process?.claimed.then(
+        () => true,
+        (err: Error) => {
+          if (err.message.startsWith('option_not_applied')) return true;
+          console.error('Spare Claude Code process refused a thread:', err);
+          return false;
         },
-      });
+      );
+      let q: Query;
+      if (warm?.process && claimed) {
+        warm.canUseTool = canUseTool;
+        try {
+          q = warm.process.claim({
+            // Held until the claim settles so a refusal leaves the message for the cold fallback.
+            prompt: (async function* () {
+              if (await claimed) yield* input();
+            })(),
+            options: {
+              cwd,
+              model,
+              permissionMode: permission,
+              ...(effort && { settings: { effortLevel: effort } }),
+            },
+          });
+        } catch (err) {
+          // A spare that died before its exit was noticed throws here; nothing was sent.
+          console.error('Could not claim the spare Claude Code process:', err);
+          claimed = undefined;
+          q = cold({ model, effort, permission });
+        }
+      } else q = cold({ model, effort, permission });
+      if (warm === null || warm?.process) prewarmSpare();
       const session = {
         query: q,
         push(m: SDKUserMessage) {
@@ -630,6 +781,10 @@ export function registerAgentIpc() {
         .on('render-process-gone', session.close);
       (async () => {
         try {
+          if (claimed && !(await claimed) && !closed) {
+            q.close();
+            session.query = q = cold(session);
+          }
           for await (const m of q) {
             if (m.type === 'system' && m.subtype === 'session_state_changed') {
               session.busy();
@@ -841,29 +996,34 @@ export function registerAgentIpc() {
     const sessions = await listSessions({ dir: cwd });
     return sessions
       .sort((a, b) => b.lastModified - a.lastModified)
-      .map((s) => ({
-        id: s.sessionId,
-        title: (s.customTitle || s.summary || s.firstPrompt || 'Untitled')
-          .trim()
-          .slice(0, 48),
-        createdAt: s.createdAt ?? s.lastModified,
-        updatedAt: s.lastModified,
-        // Sessions of the repo's git worktrees are listed with the workspace.
-        ...(s.cwd && s.cwd !== cwd && { worktree: s.cwd, branch: s.gitBranch }),
-      }));
+      .map((s) => threadRow(s, cwd));
   });
+
+  // Reads one session's file, so refreshing a thread after its turn doesn't re-read the whole project.
+  ipcMain.handle(
+    'threads:info',
+    async (_, sessionId: string, cwd: string, worktree?: string) => {
+      const { getSessionInfo } = await loadSdk();
+      const s = await getSessionInfo(sessionId, { dir: worktree ?? cwd });
+      return s ? threadRow(s, cwd) : null;
+    },
+  );
 
   ipcMain.handle('threads:load', async (_, sessionId: string, cwd: string) => {
     const { getSessionMessages } = await loadSdk();
     const items: ThreadItem[] = [];
-    const patches = await savedPatches(sessionId);
+    const tools = new Map<string, Extract<Output, { type: 'tool' }>>();
+    const patches = await savedPatches(sessionId, cwd);
     // Subagent traffic carries a parent_tool_use_id; only the main conversation is shown.
     for (const m of await getSessionMessages(sessionId, { dir: cwd })) {
       if (m.parent_tool_use_id) continue;
       if (m.type === 'assistant') {
-        items.push(
-          ...blockEvents((m.message as { content: AssistantContent }).content),
-        );
+        for (const e of blockEvents(
+          (m.message as { content: AssistantContent }).content,
+        )) {
+          items.push(e);
+          if (e.type === 'tool') tools.set(e.id, e);
+        }
       } else if (m.type === 'user') {
         const { content } = m.message as {
           content:
@@ -893,10 +1053,8 @@ export function registerAgentIpc() {
         );
         for (const b of blocks) {
           if (b.type !== 'tool_result') continue;
-          const tool = items.find(
-            (i) => i.type === 'tool' && i.id === b.tool_use_id,
-          );
-          if (tool?.type !== 'tool') continue;
+          const tool = tools.get(b.tool_use_id!);
+          if (!tool) continue;
           tool.patch = patches.get(tool.id);
           if (tool.name === 'AskUserQuestion' && typeof b.content === 'string')
             tool.input = {

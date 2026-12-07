@@ -2,12 +2,35 @@ zephyr is an early-stage agent orchestration tool currently only supporting clau
 
 # Coding rules
 
-- Do not make architecture or customer facing decisions on your own, always ask the user.
-- Your goal should be to write the least number of lines of code as required without sacrificing readability and efficiency.
-- Keep abstractions thin. Simple examples include: do not reach for interfaces or classes too early, prefer in-line functions if functions are used less than a few times and wide reaching code is bad.
-- Avoid multi-line comments. Comments should be sparingly used only to let the reader understand important breakpoints in the code.
-- Use Behaviour driven tests.
-- Sparingly use unit tests for strict edge cases or when end-to-end tests will be costly. Ultimately, prefer end-to-end tests when testing consumer facing functions and behaviours.
+## Ask first
+Stop and ask before: adding a dependency, changing a schema or public API,
+changing user-facing behaviour or making any architectural choice. When unsure if something counts, ask.
+
+## Scope
+- Make the smallest change that fully solves the task. No speculative features.
+- Don't refactor, rename, or reformat code outside the task.
+- Existing project conventions override these rules.
+
+## Code
+- Optimise for readability; fewer lines is a goal, not at the cost of clarity.
+- Keep abstractions thin. No interfaces/classes until there's a second real use. Don't extract single-use functions unless they name a meaningful step.
+- Split by domain, not by size.
+- Prefer the standard library. Don't guess APIs; check source or docs.
+- Never swallow errors.
+
+## Comments
+- Only explain *why*, at non-obvious points. Single-line. No commented-out code.
+
+## Tests
+- Behaviour-driven. Prefer end-to-end tests for user-facing behaviour.
+- Unit tests only for tricky edge cases or where e2e is too costly.
+- Test behaviour, not implementation. Don't mock what you can run.
+- Never weaken or delete a test to make it pass.
+
+## Done means
+- Build, tests, and linter pass. If you couldn't run them, say so.
+- Summarise what changed and anything you were unsure about.
+- Don't commit or push unless asked.
 
 # Glossary
 

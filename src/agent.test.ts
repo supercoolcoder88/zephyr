@@ -14,13 +14,16 @@ const handlers = new Map<string, (...args: unknown[]) => unknown>();
 const sdk = vi.hoisted(() => ({
   listSessions: vi.fn(),
   getSessionMessages: vi.fn(),
+  getSessionInfo: vi.fn(),
   query: vi.fn(),
   deleteSession: vi.fn(),
+  prewarm: vi.fn(),
 }));
 const send = vi.hoisted(() => vi.fn());
+const userData = vi.hoisted(() => ({ dir: '' }));
 
 vi.mock('electron', () => ({
-  app: { isPackaged: false },
+  app: { isPackaged: false, getPath: () => userData.dir },
   BrowserWindow: { getAllWindows: () => [{ webContents: { send } }] },
   dialog: {},
   ipcMain: {
@@ -34,6 +37,10 @@ const invoke = (channel: string, ...args: unknown[]) =>
   handlers.get(channel)!({ sender: {} }, ...args);
 
 beforeAll(async () => {
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  userData.dir = await mkdtemp(path.join(tmpdir(), 'zephyr-data-'));
   const { registerAgentIpc } = await import('./agent');
   registerAgentIpc();
 });
@@ -62,6 +69,31 @@ it('lists sessions newest first, titled by custom title, summary or first prompt
     { id: 'e', title: 'x'.repeat(48), createdAt: 0, updatedAt: 0 },
   ]);
   expect(sdk.listSessions).toHaveBeenCalledWith({ dir: '/proj' });
+});
+
+it("refreshes one thread from its own session file, found in its worktree's folder", async () => {
+  sdk.getSessionInfo.mockResolvedValueOnce(
+    session('a', 4, {
+      summary: 'Summary',
+      cwd: '/proj/.zephyr/worktrees/x',
+      gitBranch: 'x',
+    }),
+  );
+  expect(
+    await invoke('threads:info', 'a', '/proj', '/proj/.zephyr/worktrees/x'),
+  ).toEqual({
+    id: 'a',
+    title: 'Summary',
+    createdAt: 4,
+    updatedAt: 4,
+    worktree: '/proj/.zephyr/worktrees/x',
+    branch: 'x',
+  });
+  expect(sdk.getSessionInfo).toHaveBeenCalledWith('a', {
+    dir: '/proj/.zephyr/worktrees/x',
+  });
+  sdk.getSessionInfo.mockResolvedValueOnce(undefined);
+  expect(await invoke('threads:info', 'gone', '/proj')).toBeNull();
 });
 
 const message = (
@@ -188,6 +220,10 @@ it('restores edit line numbers from the saved transcript', async () => {
     message('user', [{ type: 'tool_result', tool_use_id: 'e', content: 'ok' }]),
   ]);
   expect(await invoke('threads:load', 'sid', '/proj')).toEqual([
+    { type: 'tool', id: 'e', name: 'Edit', input, patch },
+  ]);
+  // A session whose folder isn't named after the given path is still found.
+  expect(await invoke('threads:load', 'sid', '/elsewhere')).toEqual([
     { type: 'tool', id: 'e', name: 'Edit', input, patch },
   ]);
   process.env.CLAUDE_CONFIG_DIR = prev;
@@ -740,6 +776,313 @@ describe('agent:send', () => {
     await expect(closed.result).resolves.toMatchObject({ behavior: 'deny' });
   });
 
+  describe('prewarmed spare', () => {
+    // A controllable stand-in for the SDK SpareProcess.
+    function fakeSpare() {
+      let claim!: { resolve(v: unknown): void; reject(e: Error): void };
+      let exit = () => {};
+      const claimed = new Promise((resolve, reject) => {
+        claim = { resolve, reject };
+      });
+      claimed.catch(() => {});
+      return {
+        claimed,
+        exited: new Promise<void>((r) => (exit = r)),
+        claim: vi.fn(
+          (args: { prompt: AsyncIterable<unknown>; options: unknown }) =>
+            fakeQuery(args),
+        ),
+        close: vi.fn(),
+        settle: claim,
+        exit: () => exit(),
+      };
+    }
+    type FakeSpare = ReturnType<typeof fakeSpare>;
+    const spares: FakeSpare[] = [];
+    const claimQuery = (spare: FakeSpare) =>
+      spare.claim.mock.results[0].value as FakeQuery;
+    const warm = async () => {
+      const { prewarmSpare } = await import('./agent');
+      await prewarmSpare();
+      return spares.at(-1)!;
+    };
+    const visible = (s: ReturnType<typeof sender>) =>
+      s.sent.filter(([, e]) => (e as { type: string }).type !== 'context');
+    const choice = { model: 'sonnet', effort: 'high' };
+
+    beforeEach(() => {
+      sdk.prewarm.mockImplementation(async () => {
+        spares.push(fakeSpare());
+        return spares.at(-1);
+      });
+    });
+    afterEach(async () => {
+      const { closeSpare } = await import('./agent');
+      closeSpare();
+      spares.length = 0;
+    });
+
+    it('prewarms one spare at launch with host-level options only', async () => {
+      await warm();
+      expect(sdk.prewarm).toHaveBeenCalledTimes(1);
+      const { options } = sdk.prewarm.mock.lastCall![0];
+      expect(options.cwd).toBeUndefined();
+      expect(options.resume).toBeUndefined();
+      expect(options).toMatchObject({
+        allowDangerouslySkipPermissions: true,
+        canUseTool: expect.any(Function),
+        env: { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
+        extraArgs: { 'replay-user-messages': null },
+      });
+      expect(sdk.query).not.toHaveBeenCalled();
+    });
+
+    it('starts a new thread on the spare, prewarms the next, and keeps using that session', async () => {
+      const spare = await warm();
+      const s = sender();
+      await send(s, 'w1', 'go', choice, [], undefined, 'plan');
+      expect(sdk.query).not.toHaveBeenCalled();
+      expect(spare.claim).toHaveBeenCalledTimes(1);
+      expect(spare.claim.mock.lastCall![0].options).toEqual({
+        cwd: '/proj',
+        model: 'sonnet',
+        permissionMode: 'plan',
+        settings: { effortLevel: 'high' },
+      });
+      await vi.waitFor(() => expect(sdk.prewarm).toHaveBeenCalledTimes(2));
+
+      const q = claimQuery(spare);
+      spare.settle.resolve({ cwd: '/proj', sessionId: 'sid' });
+      expect((await q.input.next()).value).toEqual({
+        ...userMessage('go'),
+        uuid: 'uuid-go',
+      });
+      for (const value of [
+        { type: 'system', subtype: 'init', session_id: 'sid' },
+        {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'hi' }] },
+        },
+        { type: 'result', subtype: 'success', is_error: false, result: 'ok' },
+      ])
+        q.step({ value });
+      await vi.waitFor(() =>
+        expect(visible(s)).toEqual([
+          ['w1', { type: 'session', sessionId: 'sid' }],
+          ['w1', { type: 'text', text: 'hi' }],
+          ['w1', { type: 'done', ok: true, result: 'ok' }],
+        ]),
+      );
+
+      await send(s, 'w1', 'more', choice, [], undefined, 'plan');
+      expect((await q.input.next()).value).toEqual({
+        ...userMessage('more'),
+        uuid: 'uuid-more',
+      });
+      expect(spare.claim).toHaveBeenCalledTimes(1);
+      expect(spares[1].claim).not.toHaveBeenCalled();
+      expect(sdk.query).not.toHaveBeenCalled();
+      q.step({ done: true });
+      await vi.waitFor(() =>
+        expect(s.sent.at(-1)).toEqual(['w1', { type: 'end' }]),
+      );
+    });
+
+    it('routes permission requests in a claimed session to its run', async () => {
+      const spare = await warm();
+      const s = sender();
+      await send(s, 'w2', 'go', choice);
+      spare.settle.resolve({ cwd: '/proj', sessionId: 'sid' });
+      const input = { command: 'ls' };
+      const asked = sdk.prewarm.mock.calls[0][0].options.canUseTool(
+        'Bash',
+        input,
+        {
+          signal: new AbortController().signal,
+          toolUseID: 'tool-r1',
+          requestId: 'r1',
+        },
+      );
+      expect(s.sent).toEqual([
+        [
+          'w2',
+          {
+            type: 'permission',
+            request: { id: 'r1', tool: 'Bash', input, toolUseId: 'tool-r1' },
+          },
+        ],
+      ]);
+      await handlers.get('agent:permission-answer')!({}, 'w2', 'r1', true);
+      await expect(asked).resolves.toEqual({
+        behavior: 'allow',
+        updatedInput: input,
+      });
+    });
+
+    it('resumes a thread with a cold query and leaves the spare parked', async () => {
+      const spare = await warm();
+      const s = sender();
+      await send(s, 'w3', 'go', choice, [], 'sid');
+      expect(spare.claim).not.toHaveBeenCalled();
+      expect(spare.close).not.toHaveBeenCalled();
+      expect(sdk.query).toHaveBeenCalledTimes(1);
+      expect(sdk.query.mock.lastCall![0].options.resume).toBe('sid');
+      await new Promise((r) => setTimeout(r));
+      expect(sdk.prewarm).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to a cold query with the same message when the claim is refused', async () => {
+      const spare = await warm();
+      const s = sender();
+      await send(s, 'w4', 'go', choice, [], undefined, 'plan');
+      const claimed = claimQuery(spare);
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      spare.settle.reject(
+        new Error('project_settings_not_claimable: the folder sets env'),
+      );
+      claimed.step({
+        value: {
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+        },
+      });
+      await vi.waitFor(() => expect(sdk.query).toHaveBeenCalledTimes(1));
+      error.mockRestore();
+      expect(await claimed.input.next()).toEqual({
+        done: true,
+        value: undefined,
+      });
+      const { options } = sdk.query.mock.lastCall![0];
+      expect(options).toMatchObject({
+        cwd: '/proj',
+        model: 'sonnet',
+        effort: 'high',
+        permissionMode: 'plan',
+      });
+      expect(options.resume).toBeUndefined();
+      const q = lastQuery();
+      expect((await q.input.next()).value).toEqual({
+        ...userMessage('go'),
+        uuid: 'uuid-go',
+      });
+      q.step({
+        value: { type: 'system', subtype: 'init', session_id: 'cold' },
+      });
+      await vi.waitFor(() =>
+        expect(s.sent).toEqual([
+          ['w4', { type: 'session', sessionId: 'cold' }],
+        ]),
+      );
+      expect(sdk.prewarm).toHaveBeenCalledTimes(2);
+    });
+
+    it('starts cold with the same message when the spare cannot be claimed', async () => {
+      const spare = await warm();
+      const exited = new Error('SpareProcess.claim(): the spare has exited');
+      spare.claim.mockImplementationOnce(() => {
+        throw exited;
+      });
+      spare.settle.reject(new Error('spare_exited: the spare process exited'));
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const s = sender();
+      await expect(send(s, 'w10', 'go', choice)).resolves.toBeUndefined();
+      expect(error).toHaveBeenCalledWith(expect.any(String), exited);
+      await vi.waitFor(() => expect(sdk.prewarm).toHaveBeenCalledTimes(2));
+      await new Promise((r) => setTimeout(r));
+      error.mockRestore();
+      expect(sdk.query).toHaveBeenCalledTimes(1);
+      const q = lastQuery();
+      expect((await q.input.next()).value).toEqual({
+        ...userMessage('go'),
+        uuid: 'uuid-go',
+      });
+      q.step({
+        value: { type: 'system', subtype: 'init', session_id: 'cold' },
+      });
+      await vi.waitFor(() =>
+        expect(s.sent).toEqual([
+          ['w10', { type: 'session', sessionId: 'cold' }],
+        ]),
+      );
+    });
+
+    it('keeps a claimed session running when only an option was not applied', async () => {
+      const spare = await warm();
+      const s = sender();
+      await send(s, 'w5', 'go', choice);
+      spare.settle.reject(
+        new Error('option_not_applied: model: unknown model'),
+      );
+      const q = claimQuery(spare);
+      expect((await q.input.next()).value).toEqual({
+        ...userMessage('go'),
+        uuid: 'uuid-go',
+      });
+      q.step({ value: { type: 'system', subtype: 'init', session_id: 'sid' } });
+      await vi.waitFor(() =>
+        expect(s.sent).toEqual([['w5', { type: 'session', sessionId: 'sid' }]]),
+      );
+      expect(sdk.query).not.toHaveBeenCalled();
+    });
+
+    it('starts cold without waiting while the spare is still starting', async () => {
+      let started = () => {};
+      sdk.prewarm.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            spares.push(fakeSpare());
+            started = () => resolve(spares.at(-1));
+          }),
+      );
+      const { prewarmSpare } = await import('./agent');
+      const warming = prewarmSpare();
+      const s = sender();
+      await send(s, 'w6', 'go', choice);
+      expect(sdk.query).toHaveBeenCalledTimes(1);
+      started();
+      await warming;
+      expect(spares[0].claim).not.toHaveBeenCalled();
+      expect(spares[0].close).not.toHaveBeenCalled();
+      await new Promise((r) => setTimeout(r));
+      expect(sdk.prewarm).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a failed prewarm and keeps starting threads cold without retrying', async () => {
+      const failure = new Error('CLI too old for --await-claim');
+      sdk.prewarm.mockRejectedValueOnce(failure);
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { prewarmSpare } = await import('./agent');
+      await prewarmSpare();
+      expect(error).toHaveBeenCalledWith(expect.any(String), failure);
+      error.mockRestore();
+      const s = sender();
+      await send(s, 'w7', 'go', choice);
+      await send(s, 'w8', 'go', choice);
+      expect(sdk.query).toHaveBeenCalledTimes(2);
+      await new Promise((r) => setTimeout(r));
+      expect(sdk.prewarm).toHaveBeenCalledTimes(1);
+    });
+
+    it('replaces a parked spare that exited on the next new thread', async () => {
+      const spare = await warm();
+      spare.exit();
+      await new Promise((r) => setTimeout(r));
+      const s = sender();
+      await send(s, 'w9', 'go', choice);
+      expect(spare.claim).not.toHaveBeenCalled();
+      expect(sdk.query).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(sdk.prewarm).toHaveBeenCalledTimes(2));
+    });
+
+    it('closes a parked spare on quit', async () => {
+      const spare = await warm();
+      const { closeSpare } = await import('./agent');
+      closeSpare();
+      expect(spare.close).toHaveBeenCalled();
+    });
+  });
+
   describe('idle sessions', () => {
     const IDLE_MS = 10 * 60_000;
     const flush = () => new Promise((r) => setImmediate(r));
@@ -844,7 +1187,8 @@ describe('agent:send', () => {
 
 describe('agent:catalog', () => {
   it('starts one CLI per app run and re-reads skills from disk each time', async () => {
-    const { mkdtemp, mkdir, rm, writeFile } = await import('node:fs/promises');
+    const { mkdtemp, mkdir, readFile, rm, writeFile } =
+      await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const path = await import('node:path');
     const root = await mkdtemp(path.join(tmpdir(), 'zephyr-'));
@@ -911,6 +1255,67 @@ describe('agent:catalog', () => {
     await vi.waitFor(() =>
       expect(send.mock.calls).toEqual([['agent:catalog-change', proj]]),
     );
+    const saved = path.join(userData.dir, 'catalog.json');
+    expect(JSON.parse(await readFile(saved, 'utf8')).commands).toContainEqual({
+      name: 'compact',
+      description: 'Compact',
+      argumentHint: '',
+    });
+  });
+
+  it('serves the catalog saved by an earlier run without starting a CLI, then refreshes it', async () => {
+    const { mkdtemp, readFile, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const file = path.join(userData.dir, 'catalog.json');
+    const saved = {
+      commands: [{ name: 'old', description: 'Old', argumentHint: '' }],
+      models: [
+        {
+          value: 'opus',
+          displayName: 'Opus',
+          efforts: ['high'],
+          defaultEffort: 'high',
+        },
+      ],
+    };
+    await writeFile(file, JSON.stringify(saved));
+    const root = await mkdtemp(path.join(tmpdir(), 'zephyr-'));
+    process.env.CLAUDE_CONFIG_DIR = path.join(root, 'user');
+    const proj = path.join(root, 'proj');
+    const registered = new Map(handlers);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      // A fresh module stands in for the next app launch.
+      vi.resetModules();
+      const { registerAgentIpc } = await import('./agent');
+      registerAgentIpc();
+      expect(await invoke('agent:catalog', proj)).toEqual(saved);
+      expect(sdk.query).not.toHaveBeenCalled();
+
+      const fresh = { name: 'new', description: 'New', argumentHint: '' };
+      sdk.query.mockReturnValueOnce({
+        supportedCommands: async () => [{ ...fresh, builtin: true }],
+        supportedModels: async () => [],
+        close: vi.fn(),
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() =>
+        expect(send).toHaveBeenCalledWith('agent:catalog-change', proj),
+      );
+      expect(await invoke('agent:catalog', proj)).toEqual({
+        commands: [fresh],
+        models: [],
+      });
+      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({
+        commands: [fresh],
+        models: [],
+      });
+    } finally {
+      vi.useRealTimers();
+      for (const [channel, handler] of registered)
+        handlers.set(channel, handler);
+    }
   });
 });
 

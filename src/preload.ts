@@ -37,6 +37,8 @@ const agent: AgentApi = {
   close: (runId) => ipcRenderer.invoke('agent:close', runId),
   usage: () => ipcRenderer.invoke('agent:usage'),
   listThreads: (cwd) => ipcRenderer.invoke('threads:list', cwd),
+  threadInfo: (sessionId, cwd, worktree) =>
+    ipcRenderer.invoke('threads:info', sessionId, cwd, worktree),
   loadThread: (sessionId, cwd) =>
     ipcRenderer.invoke('threads:load', sessionId, cwd),
   deleteThread: (sessionId, cwd, worktree) =>

@@ -1,14 +1,23 @@
 import {
+  memo,
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type RefObject,
 } from 'react';
 import { MessageSquare } from 'lucide-react';
 import { flushSync } from 'react-dom';
-import type { Image, ModelChoice, ThreadItem } from '../../agent-types';
+import type {
+  Image,
+  ModelChoice,
+  PermissionRequest,
+  Subthread,
+  ThreadItem,
+} from '../../agent-types';
 import { stateDot, type Thread } from '../../thread';
 import Composer from '../composer/Composer';
 import Item, { Diff, editTools, Questions, summarize } from './Item';
@@ -16,6 +25,9 @@ import SubthreadDialog from './SubthreadDialog';
 import Button from '../ui/Button';
 
 const quoteWidth = 24;
+// Turns rendered before the rest of a long transcript.
+const recentTurns = 10;
+const noImages: Image[] = [];
 
 interface Props {
   thread: Thread;
@@ -50,25 +62,27 @@ export default function ChatThread({
   const scroller = useRef<HTMLDivElement>(null);
   // Follow new output only while the user is at the bottom.
   const pinned = useRef(true);
-  const [expanded, setExpanded] = useState<number[]>([]);
-  const [listed, setListed] = useState<number[]>([]);
   const [viewing, setViewing] = useState<string>();
   const closeSubthread = useCallback(() => setViewing(undefined), []);
   const [quote, setQuote] = useState<{ text: string; rect: DOMRect }>();
   const items = thread.items ?? [];
-  const turns = groupTurns(items);
-  const permissions = thread.permissions ?? [];
-  // A pending question is answered below the transcript, so its call isn't shown twice.
-  const asking = permissions.flatMap((p) =>
-    p.tool === 'AskUserQuestion' ? [p.toolUseId] : [],
+  const viewed = thread.subthreads?.find((s) => s.id === viewing);
+  const sent = [...items, ...(thread.queued ?? [])].flatMap((i) =>
+    i.type === 'user' && i.text ? [i.text] : [],
   );
-  const subthreads = thread.subthreads ?? [];
-  const viewed = subthreads.find((s) => s.id === viewing);
-
-  useLayoutEffect(() => {
+  // Keeps its identity until a message is sent, so agent output doesn't re-render the composer.
+  const history = useMemo(() => sent, [sent.join('\0')]);
+  const send = useCallback(
+    (text: string, images: Image[], choice: ModelChoice) => {
+      pinned.current = true;
+      onSend(text, images, choice);
+    },
+    [onSend],
+  );
+  const follow = useCallback(() => {
     const el = scroller.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [items.length, permissions.length, thread.queued?.length]);
+  }, []);
 
   // The composer grows and expands, so keep the newest message in view as the transcript shrinks.
   useEffect(() => {
@@ -138,169 +152,19 @@ export default function ChatThread({
         }}
         className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-6"
       >
-        {turns.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2">
-            <p className="indent-[0.1em] text-5xl font-medium tracking-widest">
-              READY
-            </p>
-            <p className="indent-[0.1em] text-2xs tracking-widest text-mute">
-              NO MESSAGES YET
-            </p>
-          </div>
-        ) : (
-          <div className="mx-auto max-w-4xl space-y-6 select-text">
-            {turns.map((turn, t) => {
-              const last = t === turns.length - 1;
-              const collapsed = !(running && last);
-              const lastTool = turn.findLastIndex((i) => i.type === 'tool');
-              let afterAgent = false;
-              const kept = turn.map((item, i) => {
-                if (item.type !== 'tool')
-                  return item.type !== 'text' || i > lastTool || afterAgent;
-                afterAgent = item.name === 'Agent' || item.name === 'Task';
-                return (
-                  item.name === 'AskUserQuestion' ||
-                  editTools.includes(item.name)
-                );
-              });
-              const hidden = collapsed ? kept.filter((k) => !k).length : 0;
-              const open = expanded.includes(t);
-              const subs = subthreads.filter((s) =>
-                turn.some((i) => i.type === 'tool' && i.id === s.id),
-              );
-              const listing = listed.includes(t);
-              return (
-                <div
-                  key={t}
-                  className={`space-y-2 ${last && justFinished ? 'flash' : ''}`}
-                >
-                  {turn.map(
-                    (item, i) =>
-                      (!hidden || open || kept[i]) &&
-                      !(item.type === 'tool' && asking.includes(item.id)) && (
-                        <Item
-                          key={i}
-                          item={item}
-                          live={running && last && i === turn.length - 1}
-                        />
-                      ),
-                  )}
-                  {(hidden > 0 || subs.length > 0) && (
-                    <div className="flex justify-end gap-4">
-                      {subs.length > 0 && (
-                        <Button
-                          aria-expanded={listing}
-                          onClick={() => setListed(toggle(listed, t))}
-                        >
-                          {listing
-                            ? '[ HIDE SUBTHREADS ]'
-                            : `[ SUBTHREADS ${subs.length} ]`}
-                        </Button>
-                      )}
-                      {hidden > 0 && (
-                        <Button
-                          aria-expanded={open}
-                          onClick={() => setExpanded(toggle(expanded, t))}
-                        >
-                          {open ? '[ HIDE THINKING ]' : '[ SHOW THINKING ]'}
-                        </Button>
-                      )}
-                    </div>
-                  )}
-                  {listing && (
-                    <ul className="border border-line">
-                      {subs.map((sub) => (
-                        <li key={sub.id}>
-                          <button
-                            type="button"
-                            onClick={() => setViewing(sub.id)}
-                            className="flex w-full items-center gap-3 px-3 py-1 text-left text-sm transition-colors duration-150 ease-mech hover:bg-line"
-                          >
-                            <span
-                              aria-label={sub.state}
-                              className={`size-1.5 shrink-0 ${stateDot[sub.state]}`}
-                            />
-                            <span className="truncate">{sub.title}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              );
-            })}
-            {thread.queued?.map((item) => (
-              <div key={item.uuid} className="opacity-50">
-                <Item item={item} live={false} />
-              </div>
-            ))}
-            {running && !permissions.length && <Wave />}
-            {thread.conflict && !running && (
-              <Button variant="primary" size="md" onClick={onResolve}>
-                [ RESOLVE WITH AGENT ]
-              </Button>
-            )}
-            {permissions.map((request) => {
-              if (request.tool === 'AskUserQuestion')
-                return (
-                  <Questions
-                    key={request.id}
-                    id={request.id}
-                    input={request.input}
-                    onAnswer={(answers) =>
-                      onAnswer(request.id, !!answers, answers)
-                    }
-                  />
-                );
-              const { command } = request.input as { command?: unknown };
-              const title =
-                typeof command === 'string'
-                  ? request.title
-                  : (request.title ?? summarize(request.input));
-              return (
-                <div
-                  key={request.id}
-                  role="group"
-                  aria-label="Permission request"
-                  className="flex items-start gap-4 border border-line-strong bg-panel px-3 py-2"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <p className="text-2xs tracking-widest text-mute uppercase">
-                      {request.tool}
-                    </p>
-                    {editTools.includes(request.tool) && (
-                      <Diff input={request.input} />
-                    )}
-                    {title && title !== command && (
-                      <p className="text-sm break-words">{title}</p>
-                    )}
-                    {typeof command === 'string' && (
-                      <p className="text-sm break-words whitespace-pre-wrap">
-                        {command}
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex shrink-0 gap-2">
-                    <Button
-                      variant="primary"
-                      size="md"
-                      onClick={() => onAnswer(request.id, true)}
-                    >
-                      [ ALLOW ]
-                    </Button>
-                    <Button
-                      variant="destructive"
-                      size="md"
-                      onClick={() => onAnswer(request.id, false)}
-                    >
-                      [ DENY ]
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <Transcript
+          items={thread.items}
+          subthreads={thread.subthreads}
+          permissions={thread.permissions}
+          queued={thread.queued}
+          conflict={!!thread.conflict}
+          running={running}
+          justFinished={justFinished}
+          onResolve={onResolve}
+          onAnswer={onAnswer}
+          onView={setViewing}
+          onGrow={follow}
+        />
       </div>
 
       {quote && (
@@ -339,23 +203,232 @@ export default function ChatThread({
         onIsolate={onIsolate}
         onMerge={thread.worktree && !running ? onMerge : undefined}
         running={running}
-        history={[...items, ...(thread.queued ?? [])].flatMap((i) =>
-          i.type === 'user' && i.text ? [i.text] : [],
-        )}
+        history={history}
         prompt={prompt}
         onPrompt={onPrompt}
-        images={thread.images ?? []}
+        images={thread.images ?? noImages}
         onImages={onImages}
-        onSend={(text, images, choice) => {
-          pinned.current = true;
-          onSend(text, images, choice);
-        }}
+        onSend={send}
         onCancel={onCancel}
         composer={composer}
       />
     </section>
   );
 }
+
+interface TranscriptProps {
+  items?: ThreadItem[];
+  subthreads?: Subthread[];
+  permissions?: PermissionRequest[];
+  queued?: Thread['queued'];
+  conflict: boolean;
+  running: boolean;
+  justFinished: boolean;
+  onResolve(): void;
+  onAnswer: Props['onAnswer'];
+  onView(subthread: string): void;
+  // Called after the transcript grows, to keep the newest output in view.
+  onGrow(): void;
+}
+
+// Memoised apart from the composer, so typing doesn't re-render the transcript.
+const Transcript = memo(function Transcript({
+  items = [],
+  subthreads = [],
+  permissions = [],
+  queued,
+  conflict,
+  running,
+  justFinished,
+  onResolve,
+  onAnswer,
+  onView,
+  onGrow,
+}: TranscriptProps) {
+  const [expanded, setExpanded] = useState<number[]>([]);
+  const [listed, setListed] = useState<number[]>([]);
+  const turns = groupTurns(items);
+  // A long thread paints its newest turns first and renders the rest after.
+  const [all, setAll] = useState(false);
+  const shown = all ? turns : turns.slice(-recentTurns);
+  const partial = shown.length < turns.length;
+  useEffect(() => {
+    if (partial) startTransition(() => setAll(true));
+  }, [partial]);
+  // A pending question is answered below the transcript, so its call isn't shown twice.
+  const asking = permissions.flatMap((p) =>
+    p.tool === 'AskUserQuestion' ? [p.toolUseId] : [],
+  );
+
+  useLayoutEffect(onGrow, [
+    items.length,
+    shown.length,
+    permissions.length,
+    queued?.length,
+  ]);
+
+  return turns.length === 0 ? (
+    <div className="flex h-full flex-col items-center justify-center gap-2">
+      <p className="indent-[0.1em] text-5xl font-medium tracking-widest">
+        READY
+      </p>
+      <p className="indent-[0.1em] text-2xs tracking-widest text-mute">
+        NO MESSAGES YET
+      </p>
+    </div>
+  ) : (
+    <div className="mx-auto max-w-4xl space-y-6 select-text">
+      {shown.map((turn, i) => {
+        const t = turns.length - shown.length + i;
+        const last = t === turns.length - 1;
+        const collapsed = !(running && last);
+        const lastTool = turn.findLastIndex((i) => i.type === 'tool');
+        let afterAgent = false;
+        const kept = turn.map((item, i) => {
+          if (item.type !== 'tool')
+            return item.type !== 'text' || i > lastTool || afterAgent;
+          afterAgent = item.name === 'Agent' || item.name === 'Task';
+          return (
+            item.name === 'AskUserQuestion' || editTools.includes(item.name)
+          );
+        });
+        const hidden = collapsed ? kept.filter((k) => !k).length : 0;
+        const open = expanded.includes(t);
+        const subs = subthreads.filter((s) =>
+          turn.some((i) => i.type === 'tool' && i.id === s.id),
+        );
+        const listing = listed.includes(t);
+        return (
+          <div
+            key={t}
+            className={`space-y-2 [contain-intrinsic-size:auto_240px] [content-visibility:auto] ${last && justFinished ? 'flash' : ''}`}
+          >
+            {turn.map(
+              (item, i) =>
+                (!hidden || open || kept[i]) &&
+                !(item.type === 'tool' && asking.includes(item.id)) && (
+                  <Item
+                    key={i}
+                    item={item}
+                    live={running && last && i === turn.length - 1}
+                  />
+                ),
+            )}
+            {(hidden > 0 || subs.length > 0) && (
+              <div className="flex justify-end gap-4">
+                {subs.length > 0 && (
+                  <Button
+                    aria-expanded={listing}
+                    onClick={() => setListed(toggle(listed, t))}
+                  >
+                    {listing
+                      ? '[ HIDE SUBTHREADS ]'
+                      : `[ SUBTHREADS ${subs.length} ]`}
+                  </Button>
+                )}
+                {hidden > 0 && (
+                  <Button
+                    aria-expanded={open}
+                    onClick={() => setExpanded(toggle(expanded, t))}
+                  >
+                    {open ? '[ HIDE THINKING ]' : '[ SHOW THINKING ]'}
+                  </Button>
+                )}
+              </div>
+            )}
+            {listing && (
+              <ul className="border border-line">
+                {subs.map((sub) => (
+                  <li key={sub.id}>
+                    <button
+                      type="button"
+                      onClick={() => onView(sub.id)}
+                      className="flex w-full items-center gap-3 px-3 py-1 text-left text-sm transition-colors duration-150 ease-mech hover:bg-line"
+                    >
+                      <span
+                        aria-label={sub.state}
+                        className={`size-1.5 shrink-0 ${stateDot[sub.state]}`}
+                      />
+                      <span className="truncate">{sub.title}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        );
+      })}
+      {queued?.map((item) => (
+        <div key={item.uuid} className="opacity-50">
+          <Item item={item} live={false} />
+        </div>
+      ))}
+      {running && !permissions.length && <Wave />}
+      {conflict && !running && (
+        <Button variant="primary" size="md" onClick={onResolve}>
+          [ RESOLVE WITH AGENT ]
+        </Button>
+      )}
+      {permissions.map((request) => {
+        if (request.tool === 'AskUserQuestion')
+          return (
+            <Questions
+              key={request.id}
+              id={request.id}
+              input={request.input}
+              onAnswer={(answers) => onAnswer(request.id, !!answers, answers)}
+            />
+          );
+        const { command } = request.input as { command?: unknown };
+        const title =
+          typeof command === 'string'
+            ? request.title
+            : (request.title ?? summarize(request.input));
+        return (
+          <div
+            key={request.id}
+            role="group"
+            aria-label="Permission request"
+            className="flex items-start gap-4 border border-line-strong bg-panel px-3 py-2"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="text-2xs tracking-widest text-mute uppercase">
+                {request.tool}
+              </p>
+              {editTools.includes(request.tool) && (
+                <Diff input={request.input} />
+              )}
+              {title && title !== command && (
+                <p className="text-sm break-words">{title}</p>
+              )}
+              {typeof command === 'string' && (
+                <p className="text-sm break-words whitespace-pre-wrap">
+                  {command}
+                </p>
+              )}
+            </div>
+            <div className="flex shrink-0 gap-2">
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => onAnswer(request.id, true)}
+              >
+                [ ALLOW ]
+              </Button>
+              <Button
+                variant="destructive"
+                size="md"
+                onClick={() => onAnswer(request.id, false)}
+              >
+                [ DENY ]
+              </Button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
 // A turn starts at each user message and runs until the next one.
 function groupTurns(items: ThreadItem[]) {

@@ -1,7 +1,12 @@
 import { app, BrowserWindow, Menu, shell } from 'electron';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
-import { loadCatalog, registerAgentIpc } from './agent';
+import {
+  closeSpare,
+  loadCatalog,
+  prewarmSpare,
+  registerAgentIpc,
+} from './agent';
 import { registerBacklogIpc } from './backlog';
 import { registerTerminalIpc } from './terminal';
 import { registerUpdateIpc } from './update';
@@ -65,6 +70,8 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   registerAgentIpc();
   loadCatalog().catch(() => {});
+  prewarmSpare();
+  app.on('will-quit', closeSpare);
   registerBacklogIpc();
   registerUpdateIpc();
   registerTerminalIpc();

@@ -109,6 +109,16 @@ export interface ModelChoice {
   effort?: Effort;
 }
 
+// A saved session as the sidebar lists it.
+export interface ThreadRow {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  worktree?: string;
+  branch?: string;
+}
+
 export interface AgentApi {
   // Starts the run's session or queues into the live one; resolves once queued.
   send(
@@ -146,16 +156,13 @@ export interface AgentApi {
   // Null when plan rate limits don't apply, e.g. API key auth.
   usage(): Promise<UsageWindow[] | null>;
   onEvent(listener: (runId: string, event: AgentEvent) => void): () => void;
-  listThreads(cwd: string): Promise<
-    {
-      id: string;
-      title: string;
-      createdAt: number;
-      updatedAt: number;
-      worktree?: string;
-      branch?: string;
-    }[]
-  >;
+  listThreads(cwd: string): Promise<ThreadRow[]>;
+  // Null when the session's file is gone.
+  threadInfo(
+    sessionId: string,
+    cwd: string,
+    worktree?: string,
+  ): Promise<ThreadRow | null>;
   loadThread(sessionId: string, cwd: string): Promise<ThreadItem[]>;
   // Also removes the thread's worktree when Zephyr created it.
   deleteThread(
