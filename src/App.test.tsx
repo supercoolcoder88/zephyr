@@ -1,6 +1,7 @@
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -16,7 +17,12 @@ import type {
   BacklogEntry,
   BacklogApi,
   TerminalApi,
+  ThreadItem,
 } from './agent-types';
+
+// Recently viewed threads stay mounted in display:none, which only role queries skip by default.
+configure({ defaultIgnore: 'script, style, [style*="display: none"] *' });
+const promptBox = () => screen.getByRole<HTMLTextAreaElement>('combobox');
 
 // jsdom has no canvas, so the terminal records what it is asked to show.
 const screenText: string[] = [];
@@ -306,10 +312,7 @@ async function openAnother(user: User, cwd: string) {
 }
 
 async function sendPrompt(user: User, text: string) {
-  await user.type(
-    screen.getByPlaceholderText('Ask the agent…'),
-    `${text}{Enter}`,
-  );
+  await user.type(promptBox(), `${text}{Enter}`);
 }
 
 const row = (title: RegExp) =>
@@ -445,6 +448,17 @@ it('lists sessions, opens the newest folded to its answer and loads each thread 
   ]);
 });
 
+it('keeps the empty screen hidden until a thread turns out to be empty', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  let loaded!: (items: ThreadItem[]) => void;
+  agent.loadThread.mockReturnValue(new Promise((r) => (loaded = r)));
+  await open();
+  expect(heading()).toBe('Newest');
+  expect(screen.queryByText('NO MESSAGES YET')).toBeNull();
+  await act(async () => loaded([]));
+  expect(screen.getByText('NO MESSAGES YET')).toBeInTheDocument();
+});
+
 it('shows a load failure in the chat', async () => {
   agent.listThreads.mockResolvedValue(list);
   agent.loadThread.mockRejectedValue(new Error('transcript missing'));
@@ -457,7 +471,7 @@ it('attaches pasted images, keeps them with a draft and sends them', async () =>
   const user = await open();
   await user.keyboard('{Control>}n{/Control}');
   const paste = (file = new File(['png'], 'shot.png', { type: 'image/png' })) =>
-    fireEvent.paste(screen.getByPlaceholderText('Ask the agent…'), {
+    fireEvent.paste(promptBox(), {
       clipboardData: { files: [file] },
     });
   const removeImage = () =>
@@ -540,10 +554,7 @@ it('swaps a draft to its session id and refreshes its title after the run', asyn
   expect(screen.queryByText(/DONE|\$/)).toBeNull();
   expect(agent.loadThread).not.toHaveBeenCalledWith('sid', '/proj');
 
-  await user.type(
-    screen.getByPlaceholderText('Ask the agent…'),
-    'second{Shift>}{Enter}{/Shift}prompt{Enter}',
-  );
+  await user.type(promptBox(), 'second{Shift>}{Enter}{/Shift}prompt{Enter}');
   expect(agent.send).toHaveBeenLastCalledWith(
     runId,
     'second\nprompt',
@@ -559,29 +570,90 @@ it('swaps a draft to its session id and refreshes its title after the run', asyn
 it('keeps drafts with text at the top and drops untouched ones', async () => {
   agent.listThreads.mockResolvedValue(list);
   const user = await open();
-  const composer = () => screen.getByPlaceholderText('Ask the agent…');
   await user.click(screen.getByRole('button', { name: /Older/ }));
   await sendPrompt(user, 'go');
   await user.keyboard('{Control>}n{/Control}');
-  expect(composer()).toHaveFocus();
+  expect(promptBox()).toHaveFocus();
   expect(sidebarTitles()).toEqual(['New thread', 'Newest', 'Older']);
   await user.keyboard('{Control>}n{/Control}');
-  expect(composer()).toHaveFocus();
+  expect(promptBox()).toHaveFocus();
   expect(sidebarTitles()).toEqual(['New thread', 'Newest', 'Older']);
   await user.click(screen.getByRole('button', { name: /Newest/ }));
   expect(sidebarTitles()).toEqual(['Newest', 'Older']);
 
   await user.keyboard('{Control>}n{/Control}');
-  await user.type(composer(), 'half typed');
+  await user.type(promptBox(), 'half typed');
   await user.click(screen.getByRole('button', { name: /Newest/ }));
   expect(sidebarTitles()).toEqual(['New thread', 'Newest', 'Older']);
   expect(row(/New thread/).getByLabelText('draft')).toBeInTheDocument();
   await user.click(screen.getByRole('button', { name: /New thread/ }));
-  expect(composer()).toHaveValue('half typed');
+  expect(promptBox()).toHaveValue('half typed');
 
   await remove(user, /New thread/);
   expect(agent.deleteThread).not.toHaveBeenCalled();
   expect(sidebarTitles()).toEqual(['Newest', 'Older']);
+  expect(heading()).toBe('Newest');
+});
+
+// Leaves every transcript load pending until the test settles it.
+function holdLoads() {
+  const loads: {
+    id: string;
+    resolve(items: ThreadItem[]): void;
+    reject(err: Error): void;
+  }[] = [];
+  agent.loadThread.mockImplementation(
+    (id: string) =>
+      new Promise((resolve, reject) => loads.push({ id, resolve, reject })),
+  );
+  return loads;
+}
+
+it('loads a thread on hover, joining that load when opened and retrying a failed one', async () => {
+  agent.listThreads.mockResolvedValue(withOldest);
+  const loads = holdLoads();
+  const user = await open();
+  await user.hover(screen.getByRole('button', { name: /Older/ }));
+  await user.hover(screen.getByRole('button', { name: /Oldest/ }));
+  expect(loads.map((l) => l.id)).toEqual(['b', 'a', 'c']);
+  expect(heading()).toBe('Newest');
+
+  await user.click(screen.getByRole('button', { name: /Older/ }));
+  expect(loads).toHaveLength(3);
+  await sendPrompt(user, 'sent early');
+  await act(async () => loads[1].resolve([{ type: 'text', text: 'history' }]));
+  expect(
+    screen
+      .getByText('history')
+      .compareDocumentPosition(screen.getByText('sent early')),
+  ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+  await act(async () => loads[2].reject(new Error('transcript missing')));
+  await user.click(screen.getByRole('button', { name: /Oldest/ }));
+  expect(screen.queryByText('transcript missing')).toBeNull();
+  expect(loads.map((l) => l.id)).toEqual(['b', 'a', 'c', 'c']);
+  await act(async () => loads[3].reject(new Error('transcript missing')));
+  expect(screen.getByText('transcript missing')).toBeInTheDocument();
+});
+
+it('loads the first 3 listed threads one at a time after launch', async () => {
+  localStorage.setItem('projects', '["/proj"]');
+  agent.listThreads.mockResolvedValue([
+    ...withOldest,
+    { id: 'd', title: 'Fourth', createdAt: now - 4, updatedAt: now - 4 },
+    { id: 'e', title: 'Fifth', createdAt: now - 5, updatedAt: now - 5 },
+  ]);
+  const loads = holdLoads();
+  render(<App />);
+  for (const id of ['b', 'a', 'c', 'd']) {
+    await vi.waitFor(() => expect(loads.at(-1)?.id).toBe(id));
+    // Long enough for a second load to start if they overlapped.
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(loads.at(-1)?.id).toBe(id);
+    await act(async () => loads.at(-1)!.resolve([]));
+  }
+  await act(() => new Promise((r) => setTimeout(r, 20)));
+  expect(loads.map((l) => l.id)).toEqual(['b', 'a', 'c', 'd']);
   expect(heading()).toBe('Newest');
 });
 
@@ -609,14 +681,109 @@ it('types without re-rendering the transcript or other threads, keeping the text
 
   await user.click(screen.getByRole('button', { name: /Older/ }));
   await user.click(screen.getByRole('button', { name: /Newest/ }));
-  expect(screen.getByPlaceholderText('Ask the agent…')).toHaveValue('hi');
+  expect(promptBox()).toHaveValue('hi');
+});
+
+it('keeps the last four viewed threads mounted, reusing one on return without re-rendering it', async () => {
+  agent.listThreads.mockResolvedValue(
+    ['One', 'Two', 'Three', 'Four', 'Five'].map((title, i) => ({
+      id: title,
+      title,
+      createdAt: now - i,
+      updatedAt: now - i,
+    })),
+  );
+  agent.loadThread.mockImplementation(async (id: string) => [
+    { type: 'user', text: `ask ${id}` },
+    { type: 'text', text: `answer ${id}` },
+  ]);
+  const user = await open();
+  const go = (title: string) =>
+    user.click(screen.getByRole('button', { name: new RegExp(title) }));
+  const mounted = () =>
+    screen
+      .getAllByRole('heading', { level: 1, hidden: true })
+      .map((h) => h.textContent)
+      .toSorted();
+  const one = await screen.findByText('answer One');
+  for (const title of ['Two', 'Three', 'Four']) await go(title);
+  expect(one).not.toBeVisible();
+
+  rendered.clear();
+  await go('One');
+  expect(screen.getByText('answer One')).toBe(one);
+  expect(one).toBeVisible();
+  expect(promptBox()).toHaveFocus();
+  expect(rendered.items).toEqual([]);
+
+  await go('Five');
+  expect(mounted()).toEqual(['Five', 'Four', 'One', 'Three']);
+  await go('Two');
+  expect(screen.getByText('answer Two')).toBeVisible();
+  expect(mounted()).toEqual(['Five', 'Four', 'One', 'Two']);
+});
+
+it('updates a hidden running thread without re-rendering the open one', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  agent.loadThread.mockResolvedValue([
+    { type: 'user', text: 'ask' },
+    { type: 'text', text: 'saved' },
+  ]);
+  const user = await open();
+  await screen.findByText('saved');
+  await sendPrompt(user, 'go');
+  await user.click(screen.getByRole('button', { name: /Older/ }));
+  await user.type(promptBox(), 'mine');
+
+  rendered.clear();
+  await act(async () => emit({ type: 'text', text: 'late output' }));
+  // Only the hidden thread's: its previous item stops being the live one.
+  expect(rendered.items).toEqual([
+    { type: 'user', text: 'go' },
+    { type: 'text', text: 'late output' },
+  ]);
+  expect(rendered.buttons).not.toContain('[ SEND ]');
+  expect(screen.queryByText('late output')).toBeNull();
+  expect(promptBox()).toHaveValue('mine');
+
+  await user.click(screen.getByRole('button', { name: /Newest/ }));
+  expect(screen.getByText('late output')).toBeVisible();
+});
+
+it('attaches an image that finishes loading after a switch to the thread it was pasted in', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  const user = await open();
+  fireEvent.paste(promptBox(), {
+    clipboardData: {
+      files: [new File(['png'], 'shot.png', { type: 'image/png' })],
+    },
+  });
+  fireEvent.click(screen.getByRole('button', { name: /Older/ }));
+  await user.click(screen.getByRole('button', { name: /Newest/ }));
+  expect(
+    await screen.findByRole('button', { name: 'Remove image' }),
+  ).toBeInTheDocument();
+});
+
+it('shows and sends the model picked in another thread on return', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  const user = await open();
+  await user.click(screen.getByRole('button', { name: /Older/ }));
+  await user.click(await screen.findByRole('button', { name: /^Opus 5.5/ }));
+  await user.click(screen.getByRole('menuitemradio', { name: /^Sonnet 5.5/ }));
+  await user.click(screen.getByRole('button', { name: /Newest/ }));
+  expect(
+    screen.getByRole('button', { name: /^Sonnet 5.5/ }),
+  ).toBeInTheDocument();
+  await sendPrompt(user, 'go');
+  expect(agent.send.mock.lastCall![5]).toEqual({ model: 'sonnet' });
 });
 
 it('marks a draft once it has text and unmarks it when cleared', async () => {
   agent.listThreads.mockResolvedValue(list);
   const user = await open();
   await user.keyboard('{Control>}n{/Control}');
-  const composer = screen.getByPlaceholderText('Ask the agent…');
+  const composer = promptBox();
   await user.type(composer, '  ');
   expect(row(/New thread/).getByLabelText('read')).toBeInTheDocument();
   await user.type(composer, 'x');
@@ -647,6 +814,67 @@ it('renders a streamed item without re-rendering earlier items, other threads or
   expect(rowRenders('Older')).toBe(0);
   expect(rowRenders('Newest')).toBeGreaterThan(0);
   expect(rendered.buttons).not.toContain('[ SEND ]');
+});
+
+const nextFrame = () =>
+  act(() => new Promise((done) => requestAnimationFrame(done)));
+
+it('streams text once per frame without re-rendering the composer, then finishes it in place', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  const user = await open();
+  await sendPrompt(user, 'go');
+  act(() => {
+    emit({ type: 'state', state: 'running' });
+    emit({ type: 'text-start' });
+    emit({ type: 'text-delta', text: 'Once' });
+  });
+  await nextFrame();
+  expect(rendered.buttons).toContain('[ STOP ]');
+  rendered.clear();
+  vi.mocked(threadState).mockClear();
+
+  act(() => {
+    emit({ type: 'text-delta', text: ' **upon' });
+    emit({ type: 'text-delta', text: ' a time**' });
+  });
+  expect(rendered.items).toEqual([]);
+  await nextFrame();
+  const text = 'Once **upon a time**';
+  expect(rendered.items).toEqual([{ type: 'text', text }]);
+  expect(rendered.buttons).not.toContain('[ STOP ]');
+  expect(rendered.buttons).not.toContain('[ SEND ]');
+  expect(rowRenders('Older')).toBe(0);
+
+  const bold = screen.getByText('upon a time');
+  // The last delta's frame is still pending when the block finishes.
+  act(() => {
+    emit({ type: 'text-delta', text: '.' });
+    emit({ type: 'text', text: `${text}.` });
+  });
+  await nextFrame();
+  expect(screen.getByText('upon a time')).toBe(bold);
+});
+
+it('keeps text cut off by a stop, above the stopped line', async () => {
+  agent.listThreads.mockResolvedValue(list);
+  const user = await open();
+  await sendPrompt(user, 'go');
+  act(() => {
+    emit({ type: 'state', state: 'running' });
+    emit({ type: 'text-start' });
+    emit({ type: 'text-delta', text: 'half a thou' });
+  });
+  await user.click(screen.getByRole('button', { name: '[ STOP ]' }));
+  act(() => {
+    emit({ type: 'done', ok: false, result: 'error_during_execution' });
+    finishRun();
+  });
+  await nextFrame();
+  expect(
+    screen
+      .getByText('half a thou')
+      .compareDocumentPosition(screen.getByText('STOPPED')),
+  ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 });
 
 it('deletes threads after confirmation, moving to the next one or a fresh draft', async () => {
@@ -1423,6 +1651,101 @@ it('reopens the projects left open, collapsed as they were, across restarts', as
   );
 });
 
+// Saved projects whose listings the test settles by hand.
+function launchWith(...cwds: string[]) {
+  localStorage.setItem('projects', JSON.stringify(cwds));
+  const listings = new Map(
+    cwds.map((cwd) => [cwd, Promise.withResolvers<typeof list>()]),
+  );
+  agent.listThreads.mockImplementation(
+    (cwd: string) => listings.get(cwd)!.promise,
+  );
+  render(<App />);
+  const thread = (cwd: string) => ({
+    ...list[0],
+    id: cwd,
+    title: `Thread ${cwd}`,
+  });
+  return {
+    user: userEvent.setup(),
+    arrive: (cwd: string) =>
+      act(async () => listings.get(cwd)!.resolve([thread(cwd)])),
+    fail: (cwd: string) =>
+      act(async () => listings.get(cwd)!.reject(new Error('unreadable'))),
+  };
+}
+
+it('opens the first project as soon as it is listed, without waiting for the rest', async () => {
+  const { arrive, fail } = launchWith('/a', '/b', '/c');
+  expect(screen.queryByRole('button', { name: '[ OPEN FOLDER ]' })).toBeNull();
+  await arrive('/a');
+  expect(heading()).toBe('Thread /a');
+  expect(agent.loadThread).toHaveBeenCalledWith('/a', '/a');
+
+  await arrive('/b');
+  expect(screen.getByRole('button', { name: /Thread \/b/ })).toBeVisible();
+  await fail('/c');
+  expect(heading()).toBe('Thread /a');
+  expect(agent.loadThread).toHaveBeenCalledTimes(1);
+});
+
+it('keeps what the user opened, started or typed in while the first project was still loading', async () => {
+  const opened = launchWith('/a', '/b', '/c');
+  await opened.arrive('/b');
+  await opened.arrive('/c');
+  await opened.user.click(screen.getByRole('button', { name: /Thread \/c/ }));
+  await opened.arrive('/a');
+  expect(heading()).toBe('Thread /c');
+  cleanup();
+
+  const started = launchWith('/a', '/b');
+  await started.arrive('/b');
+  await started.user.click(screen.getByRole('button', { name: 'New in a' }));
+  await started.arrive('/a');
+  expect(heading()).toBe('New thread');
+  expect(screen.getByRole('button', { name: /Thread \/a/ })).toBeVisible();
+  cleanup();
+
+  const typed = launchWith('/a', '/b');
+  await typed.arrive('/b');
+  const composer = promptBox();
+  await typed.user.type(composer, 'hel');
+  await typed.arrive('/a');
+  await typed.user.type(composer, 'lo');
+  expect(heading()).toBe('Thread /b');
+  expect(composer).toHaveValue('hello');
+});
+
+it('opens the folder it was launched with ahead of slower saved projects', async () => {
+  history.replaceState(null, '', '?workspace=%2Fb');
+  const { arrive } = launchWith('/a', '/b');
+  history.replaceState(null, '', '/');
+  await arrive('/b');
+  expect(heading()).toBe('Thread /b');
+  expect(agent.loadThread).toHaveBeenCalledWith('/b', '/b');
+  await arrive('/a');
+  expect(heading()).toBe('Thread /b');
+});
+
+it('opens another project when the first fails to list, or the folder screen when all do', async () => {
+  const folderScreen = () =>
+    screen.queryByRole('button', { name: '[ OPEN FOLDER ]' });
+  const some = launchWith('/a', '/b', '/c');
+  await some.fail('/a');
+  expect(folderScreen()).toBeNull();
+  await some.arrive('/c');
+  await some.arrive('/b');
+  expect(heading()).toBe('Thread /b');
+  expect(agent.loadThread).toHaveBeenCalledWith('/b', '/b');
+  cleanup();
+
+  const none = launchWith('/a', '/b');
+  await none.fail('/a');
+  expect(folderScreen()).toBeNull();
+  await none.fail('/b');
+  expect(folderScreen()).toBeVisible();
+});
+
 it('opens at most four projects', async () => {
   const user = await open();
   for (const cwd of ['/b', '/c', '/d']) await openAnother(user, cwd);
@@ -2119,8 +2442,7 @@ it('copies an entry dropped on the chat into the composer, ignoring plain text',
 it('fills the empty draft, or starts a new thread, from an entry dropped on the new thread zone', async () => {
   await openWithBacklog([{ line: 0, text: 'ship', done: false }]);
   const zone = () => screen.queryByText('[ + NEW THREAD ]');
-  const box =
-    screen.getByPlaceholderText<HTMLTextAreaElement>('Ask the agent…');
+  const box = promptBox();
   const dropOnZone = () => {
     const dataTransfer = transfer();
     fireEvent.dragStart(entryRow('ship'), { dataTransfer });
@@ -2144,8 +2466,7 @@ it('fills the empty draft, or starts a new thread, from an entry dropped on the 
 
   dropOnZone();
   expect(sidebarTitles()).toEqual(['New thread', 'New thread']);
-  const fresh =
-    screen.getByPlaceholderText<HTMLTextAreaElement>('Ask the agent…');
+  const fresh = promptBox();
   expect(fresh).toHaveValue('ship');
   expect(fresh).toHaveFocus();
   expect([fresh.selectionStart, fresh.selectionEnd]).toEqual([4, 4]);
@@ -2437,6 +2758,78 @@ it("reviews a worktree's changes: discarding a file, commenting on lines and run
   expect(screen.getByRole('status')).toHaveTextContent('PASS');
 });
 
+it('caps each changed file at 40 lines, keeping an expanded one open and commentable across reloads', async () => {
+  const tree = '/proj/.zephyr/worktrees/x';
+  agent.branch.mockImplementation(async (cwd: string) =>
+    cwd === tree ? 'zephyr/x' : 'main',
+  );
+  agent.listThreads.mockResolvedValue([
+    { ...list[0], worktree: tree, branch: 'zephyr/x' },
+    list[1],
+  ]);
+  // Fresh objects each time, as a real reload returns.
+  const changes = (...paths: string[]) =>
+    paths.map((path) => ({
+      path,
+      status: 'modified',
+      binary: false,
+      hunks: [1, 101].map((start) => ({
+        oldStart: start,
+        newStart: start,
+        lines: Array.from({ length: 30 }, (_, i) => `+line ${start + i}`),
+      })),
+    }));
+  agent.changes.mockImplementation(async () => changes('a.ts', 'b.ts', 'c.ts'));
+  agent.discardFile.mockResolvedValue(undefined);
+  const user = await open();
+  await user.click(
+    await screen.findByRole('button', { name: 'Review zephyr/x' }),
+  );
+  const file = (name: string) => within(screen.getByRole('region', { name }));
+  const drawn = (name: string) =>
+    file(name).getAllByRole('button', { name: /^Select line/ }).length;
+  await screen.findByRole('region', { name: 'a.ts' });
+  expect(['a.ts', 'b.ts', 'c.ts'].map(drawn)).toEqual([40, 40, 40]);
+
+  await user.click(
+    file('a.ts').getByRole('button', { name: '[ SHOW ALL 60 LINES ]' }),
+  );
+  expect(['a.ts', 'b.ts', 'c.ts'].map(drawn)).toEqual([60, 40, 40]);
+  expect(file('a.ts').queryByRole('button', { name: /SHOW ALL/ })).toBeNull();
+
+  rendered.clear();
+  await user.click(
+    file('a.ts').getByRole('button', { name: 'Select line 129' }),
+  );
+  // Each file draws one discard button, so only the selected line's file re-rendered.
+  expect(rendered.buttons.filter((b) => b === '[ DISCARD ]')).toHaveLength(1);
+  await user.keyboard('{Shift>}');
+  await user.click(
+    file('a.ts').getByRole('button', { name: 'Select line 130' }),
+  );
+  await user.keyboard('{/Shift}');
+  await user.type(
+    screen.getByRole('textbox', { name: 'Review comment' }),
+    'Why?{Enter}',
+  );
+  expect(agent.send.mock.lastCall![1]).toBe(
+    'Review comment on a.ts (lines 129-130):\n\n```diff\n+line 129\n+line 130\n```\n\nWhy?',
+  );
+  await act(async () => finishRun());
+  expect(agent.changes).toHaveBeenCalledTimes(2);
+  expect(['a.ts', 'b.ts', 'c.ts'].map(drawn)).toEqual([60, 40, 40]);
+
+  agent.changes.mockImplementation(async () => changes('a.ts', 'c.ts'));
+  await user.click(screen.getByRole('button', { name: 'Discard b.ts' }));
+  await user.click(
+    screen.getByRole('button', { name: 'Confirm discard b.ts' }),
+  );
+  await vi.waitFor(() =>
+    expect(screen.queryByRole('region', { name: 'b.ts' })).toBeNull(),
+  );
+  expect(['a.ts', 'c.ts'].map(drawn)).toEqual([60, 40]);
+});
+
 it("offers to discard a thread whose worktree holds unmerged work, and removes a draft's worktree", async () => {
   const tree = '/proj/.zephyr/worktrees/x';
   agent.listThreads.mockResolvedValue([
@@ -2532,7 +2925,9 @@ it('opens the workspace terminal from the backlog or Ctrl+`, keeping its shell a
   const user = await open();
 
   await user.click(screen.getByRole('button', { name: '[ TERMINAL ]' }));
-  expect(dialog()).toBeInTheDocument();
+  expect(
+    await screen.findByRole('dialog', { name: 'Terminal' }),
+  ).toBeInTheDocument();
   await vi.waitFor(() =>
     expect(terminal.open).toHaveBeenCalledWith('/proj', 80, 24),
   );

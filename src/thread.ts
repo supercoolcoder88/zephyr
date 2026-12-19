@@ -34,6 +34,8 @@ export interface Thread {
   status?: 'error' | 'done';
   // Undefined until the session transcript is loaded.
   items?: ThreadItem[];
+  // The text block being written, until it's finished and joins items.
+  streaming?: string;
   // Subagents spawned by runs since the thread was opened.
   subthreads?: Subthread[];
   // Sent mid-turn; each moves into items once the CLI picks it up.

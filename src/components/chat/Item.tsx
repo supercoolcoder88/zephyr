@@ -215,6 +215,9 @@ const lineColor = { '-': 'text-code-red', '+': 'text-code-green', ' ': '' };
 
 export const editTools = ['Edit', 'MultiEdit', 'Write'];
 
+// Lines a diff draws until the rest are asked for, as thousands of them slow the whole view.
+export const diffCap = 40;
+
 // Line numbers come from the tool's patch; without one only a new file's are known.
 export function Diff({
   input,
@@ -225,20 +228,24 @@ export function Diff({
   patch?: Hunk[];
   title?: ReactNode;
 }) {
+  const [all, setAll] = useState(false);
   const { old_string, new_string, edits, content } = (input ?? {}) as {
     old_string?: string;
     new_string?: string;
     edits?: { old_string: string; new_string: string }[];
     content?: string;
   };
-  const hunks =
+  const hunks = (
     patch ??
     (typeof content === 'string'
       ? [hunk('', content, 1)]
       : typeof new_string === 'string'
         ? [hunk(old_string ?? '', new_string)]
-        : (edits?.map((e) => hunk(e.old_string, e.new_string)) ?? []));
+        : (edits?.map((e) => hunk(e.old_string, e.new_string)) ?? []))
+  ).map((h) => ({ ...h, lines: h.lines.filter((l) => !l.startsWith('\\')) }));
   if (!hunks.length) return null;
+  const total = hunks.reduce((sum, h) => sum + h.lines.length, 0);
+  let room = all ? total : diffCap;
   return (
     <div className="border border-code-line bg-code-bg text-2xs text-code-fg">
       {title}
@@ -247,33 +254,73 @@ export function Diff({
         className="max-h-96 divide-y divide-code-line overflow-auto"
       >
         {hunks.map((h, i) => {
+          const lines = h.lines.slice(0, room);
+          room -= lines.length;
+          if (!lines.length) return null;
           let [old, now] = [h.oldStart, h.newStart];
           return (
             <div key={i} className="w-max min-w-full py-1">
-              {h.lines
-                .filter((l) => !l.startsWith('\\'))
-                .map((l, j) => {
-                  const n =
-                    l[0] === '-'
-                      ? old++
-                      : l[0] === '+'
-                        ? now++
-                        : (old++, now++);
-                  return (
-                    <div key={j} className={`flex ${lineColor[l[0] as '-']}`}>
-                      <span className="w-10 shrink-0 pr-3 text-right text-code-punct">
-                        {h.newStart ? n : ''}
-                      </span>
-                      <span className="pr-3">{l}</span>
-                    </div>
-                  );
-                })}
+              {lines.map((l, j) => {
+                const n =
+                  l[0] === '-' ? old++ : l[0] === '+' ? now++ : (old++, now++);
+                return (
+                  <div key={j} className={`flex ${lineColor[l[0] as '-']}`}>
+                    <span className="w-10 shrink-0 pr-3 text-right text-code-punct">
+                      {h.newStart ? n : ''}
+                    </span>
+                    <span className="pr-3">{l}</span>
+                  </div>
+                );
+              })}
             </div>
           );
         })}
       </pre>
+      {!all && total > diffCap && (
+        <div className="border-t border-code-line px-3 py-1">
+          <Button onClick={() => setAll(true)}>
+            [ SHOW ALL {total} LINES ]
+          </Button>
+        </div>
+      )}
     </div>
   );
+}
+
+// Shared, as building it registers every language's grammar.
+const highlight = rehypeHighlight();
+
+// Items never change, so reopening a thread reuses its parsed messages.
+const parsed = new WeakMap<ThreadItem, ReactNode>();
+
+function markdown(item: Extract<ThreadItem, { type: 'text' }>) {
+  let node = parsed.get(item);
+  if (!node) {
+    // Called rather than rendered, so the parsed result is what's cached.
+    node = Markdown({
+      children: item.text,
+      remarkPlugins: [remarkGfm, remarkBreaks],
+      rehypePlugins: [() => highlight],
+      components: {
+        a: (props) => <a {...props} target="_blank" />,
+        img: ({ src, alt }) =>
+          typeof src === 'string' && src ? (
+            <a href={src} target="_blank">
+              {alt || src}
+            </a>
+          ) : (
+            alt
+          ),
+        table: (props) => (
+          <div className="overflow-x-auto">
+            <table {...props} />
+          </div>
+        ),
+      },
+    });
+    parsed.set(item, node);
+  }
+  return node;
 }
 
 export default memo(function Item({
@@ -314,28 +361,7 @@ export default memo(function Item({
             live ? 'border-cyan' : 'border-line'
           }`}
         >
-          <Markdown
-            remarkPlugins={[remarkGfm, remarkBreaks]}
-            rehypePlugins={[rehypeHighlight]}
-            components={{
-              a: (props) => <a {...props} target="_blank" />,
-              img: ({ src, alt }) =>
-                typeof src === 'string' && src ? (
-                  <a href={src} target="_blank">
-                    {alt || src}
-                  </a>
-                ) : (
-                  alt
-                ),
-              table: (props) => (
-                <div className="overflow-x-auto">
-                  <table {...props} />
-                </div>
-              ),
-            }}
-          >
-            {item.text}
-          </Markdown>
+          {markdown(item)}
         </div>
       );
     case 'tool':

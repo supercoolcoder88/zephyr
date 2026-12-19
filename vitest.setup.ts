@@ -10,3 +10,10 @@ globalThis.ResizeObserver ??= class {
   unobserve() {}
   disconnect() {}
 };
+
+// jsdom has no requestIdleCallback, which loads likely threads after launch.
+globalThis.requestIdleCallback ??= (callback) =>
+  window.setTimeout(() =>
+    callback({ didTimeout: false, timeRemaining: () => 0 }),
+  );
+globalThis.cancelIdleCallback ??= (id) => clearTimeout(id);

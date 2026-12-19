@@ -11,6 +11,9 @@ interface Props {
   onReview?: () => void;
 }
 
+// Last known branch per folder, so the label doesn't pop in on every thread switch.
+const branches = new Map<string, string | null>();
+
 export default function BranchPicker({
   cwd,
   isolated,
@@ -18,13 +21,19 @@ export default function BranchPicker({
   onIsolate,
   onReview,
 }: Props) {
-  const [branch, setBranch] = useState<string | null>(null);
+  const [branch, setBranch] = useState(() => branches.get(cwd) ?? null);
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    window.agent.branch(cwd).then(setBranch, () => setBranch(null));
+    const update = (next: string | null) => {
+      branches.set(cwd, next);
+      setBranch(next);
+    };
+    // Another thread may have seen a newer branch while this one was hidden.
+    if (branches.has(cwd)) setBranch(branches.get(cwd)!);
+    window.agent.branch(cwd).then(update, () => update(null));
   }, [cwd]);
   useDismiss(root, open, () => setOpen(false));
 

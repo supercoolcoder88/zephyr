@@ -588,6 +588,12 @@ describe('agent:send', () => {
     const q = lastQuery();
     const answers = { 'Which?': 'Left, of course' };
     const patch = [{ oldStart: 4, newStart: 4, lines: ['-a', '+b'] }];
+    const streamed = (event: object, parent: string | null = null) => ({
+      type: 'stream_event',
+      parent_tool_use_id: parent,
+      event,
+    });
+    const delta = (delta: object) => ({ type: 'content_block_delta', delta });
     for (const value of [
       { type: 'system', subtype: 'init', session_id: 'sid' },
       { type: 'system', subtype: 'session_state_changed', state: 'running' },
@@ -597,6 +603,14 @@ describe('agent:send', () => {
         parent_tool_use_id: null,
         uuid: 'uuid-go',
       },
+      streamed({
+        type: 'content_block_start',
+        content_block: { type: 'text' },
+      }),
+      streamed(delta({ type: 'text_delta', text: 'h' })),
+      streamed(delta({ type: 'text_delta', text: 'from subagent' }), 't'),
+      streamed(delta({ type: 'thinking_delta', thinking: 'hmm' })),
+      streamed(delta({ type: 'input_json_delta', partial_json: '{' })),
       {
         type: 'assistant',
         message: {
@@ -653,7 +667,7 @@ describe('agent:send', () => {
       { type: 'system', subtype: 'session_state_changed', state: 'idle' },
     ])
       q.step({ value });
-    await vi.waitFor(() => expect(s.sent).toHaveLength(13));
+    await vi.waitFor(() => expect(s.sent).toHaveLength(15));
     expect(s.sent).toContainEqual(['s4', { type: 'context', percentage: 12 }]);
     expect(
       s.sent.filter(([, e]) => (e as { type: string }).type !== 'context'),
@@ -661,6 +675,8 @@ describe('agent:send', () => {
       ['s4', { type: 'session', sessionId: 'sid' }],
       ['s4', { type: 'state', state: 'running' }],
       ['s4', { type: 'picked', ids: ['uuid-go'] }],
+      ['s4', { type: 'text-start' }],
+      ['s4', { type: 'text-delta', text: 'h' }],
       ['s4', { type: 'text', text: 'hi' }],
       ['s4', { type: 'tool', id: 't', name: 'Bash', input: { cmd: 'ls' } }],
       ['s4', { type: 'subthread', id: 't', title: 'count files' }],

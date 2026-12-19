@@ -1,4 +1,5 @@
 import {
+  Activity,
   useCallback,
   useEffect,
   useMemo,
@@ -32,6 +33,8 @@ import {
 type Listed = Awaited<ReturnType<typeof window.agent.listThreads>>;
 
 const MAX_PROJECTS = 4;
+// The open thread plus the last few viewed, which stay mounted but hidden.
+const MAX_MOUNTED = 4;
 
 // Keeps unsent drafts and running threads the list doesn't know about yet,
 // plus loaded transcripts and render keys of listed threads.
@@ -54,6 +57,7 @@ function merge(mine: Thread[], cwd: string, list: Listed): Thread[] {
         updatedAt,
         status: known?.status,
         items: known?.items,
+        streaming: known?.streaming,
         subthreads: known?.subthreads,
         permissions: known?.permissions,
         queued: known?.queued,
@@ -112,8 +116,13 @@ export default function App() {
   );
   // Threads whose current run is resolving merge conflicts.
   const resolving = useRef(new Set<string>());
+  // Transcript loads in flight by thread id, so opening a thread joins its early load.
+  const loads = useRef(new Map<string, Promise<void>>());
   const runOf = (runId: string) =>
     latest.current.find((t) => t.run?.id === runId);
+  // Text blocks being written, by run id; threads catch up at most once per frame.
+  const streams = useRef(new Map<string, string>());
+  const frame = useRef(0);
   const composer = useRef<HTMLTextAreaElement>(null);
 
   function patch(id: string, update: (thread: Thread) => Thread) {
@@ -131,6 +140,33 @@ export default function App() {
 
   function append(id: string, item: ThreadItem) {
     patch(id, (t) => ({ ...t, items: [...(t.items ?? []), item] }));
+  }
+
+  function stream(runId: string, text: string) {
+    streams.current.set(runId, text);
+    frame.current ||= requestAnimationFrame(() => {
+      frame.current = 0;
+      setThreads((prev) =>
+        prev.map((t) => {
+          const streaming = t.run && streams.current.get(t.run.id);
+          return streaming === undefined || streaming === t.streaming
+            ? t
+            : { ...t, streaming };
+        }),
+      );
+    });
+  }
+
+  // Keeps text that was cut off before its block finished.
+  function settle(runId: string) {
+    const text = streams.current.get(runId);
+    if (text === undefined) return;
+    streams.current.delete(runId);
+    patchRun(runId, (t) => ({
+      ...t,
+      streaming: undefined,
+      items: text ? [...(t.items ?? []), { type: 'text', text }] : t.items,
+    }));
   }
 
   const report = (id: string) => (err: unknown) =>
@@ -175,6 +211,19 @@ export default function App() {
         const thread = runOf(runId);
         if (!thread) return;
         const { phase: current } = thread.run!;
+        if (event.type === 'text-start') return stream(runId, '');
+        if (event.type === 'text-delta') {
+          const text = streams.current.get(runId);
+          if (text !== undefined) stream(runId, text + event.text);
+          return;
+        }
+        if (
+          event.type === 'done' ||
+          event.type === 'error' ||
+          event.type === 'end' ||
+          (event.type === 'state' && event.state === 'idle')
+        )
+          settle(runId);
         if (event.type === 'end') {
           patch(thread.id, (t) =>
             t.queued?.length
@@ -295,7 +344,15 @@ export default function App() {
             ),
           }));
         }
-        if (event.type !== 'session') return append(thread.id, event);
+        if (event.type !== 'session') {
+          // In one update, so the finished text takes the streamed text's place.
+          streams.current.delete(runId);
+          return patch(thread.id, (t) => ({
+            ...t,
+            streaming: undefined,
+            items: [...(t.items ?? []), event],
+          }));
+        }
         if (!thread.draft) return;
         // A draft becomes a real thread once Claude assigns its session id.
         patch(thread.id, (t) => ({
@@ -320,9 +377,24 @@ export default function App() {
   );
   const active =
     visible.find((t) => t.key === activeKey) ?? current[0] ?? visible[0];
+  // Thread keys, most recently viewed first.
+  const [recent, setRecent] = useState<string[]>([]);
+  if (active && recent[0] !== active.key)
+    setRecent(
+      [
+        active.key,
+        ...recent.filter(
+          (key) => key !== active.key && visible.some((t) => t.key === key),
+        ),
+      ].slice(0, MAX_MOUNTED),
+    );
+  // Sorted by key, which never changes, as a moved DOM node loses its scroll position.
+  const mounted = visible
+    .filter((t) => recent.includes(t.key))
+    .toSorted((a, b) => (a.key < b.key ? -1 : 1));
   // Async work like a merge finishes after the render that started it.
-  const view = useRef({ active, current });
-  view.current = { active, current };
+  const view = useRef({ active, activeKey, current });
+  view.current = { active, activeKey, current };
 
   function choose(id: string, value: true | number | undefined) {
     setChoices((prev) => {
@@ -438,6 +510,27 @@ export default function App() {
       });
   }
 
+  function loadItems({ id, cwd, worktree }: Thread) {
+    const loading =
+      loads.current.get(id) ??
+      window.agent
+        .loadThread(id, worktree ?? cwd)
+        .then((items) =>
+          // Messages sent while it loaded go after the history.
+          patch(id, (t) => ({ ...t, items: [...items, ...(t.items ?? [])] })),
+        )
+        .finally(() => loads.current.delete(id));
+    loads.current.set(id, loading);
+    return loading;
+  }
+
+  async function preload(id: string) {
+    const thread = latest.current.find((t) => t.id === id);
+    if (!thread || thread.items) return;
+    // Opening the thread retries a failed load and shows the error.
+    await loadItems(thread).catch(() => {});
+  }
+
   function select(thread: Thread) {
     // Leaving or opening a thread marks its outcome as seen; an untouched
     // draft is dropped once left.
@@ -457,20 +550,10 @@ export default function App() {
     setActiveKey(thread.key);
     setFinishedKey(undefined);
     setError(undefined);
-    if (thread.items) return;
-    window.agent.loadThread(thread.id, thread.worktree ?? thread.cwd).then(
-      (items) => patch(thread.id, (t) => ({ ...t, items })),
-      (err) =>
-        patch(thread.id, (t) => ({
-          ...t,
-          items: [
-            {
-              type: 'error',
-              message: err instanceof Error ? err.message : String(err),
-            },
-          ],
-        })),
-    );
+    // The caller's copy may predate a finished load, and loading again would repeat the history.
+    if (latest.current.find((t) => t.id === thread.id)?.items) return;
+    // Kept as the load in flight, so opening it again doesn't report a failure twice.
+    loads.current.set(thread.id, loadItems(thread).catch(report(thread.id)));
   }
 
   function create(prompt?: string, cwd = active?.cwd) {
@@ -657,16 +740,33 @@ export default function App() {
       ...new Set([...projects, ...(launched ? [launched] : [])]),
     ].slice(-MAX_PROJECTS);
     saveProjects(() => dirs);
-    Promise.all(dirs.map((cwd) => load(cwd).catch(() => []))).then((loaded) => {
-      const first = loaded[launched ? dirs.indexOf(launched) : 0]?.[0];
-      if (first) select(first);
-      setBooted(true);
+    const listings = dirs.map((cwd) => load(cwd).catch((): Thread[] => []));
+    const settled = Promise.all(listings);
+    listings[launched ? dirs.indexOf(launched) : 0]?.then(async (preferred) => {
+      const first = preferred[0] ?? (await settled).flat()[0];
+      // The user may have opened a thread in another project meanwhile.
+      if (first && !view.current.activeKey) select(first);
     });
+    settled.then(() => setBooted(true));
   }, []);
+
+  // Loads the threads most likely to be opened next, once the app is idle.
+  useEffect(() => {
+    if (!booted) return;
+    const idle = requestIdleCallback(async () => {
+      // Parsing blocks the main process, so the opened thread loads first, then one at a time.
+      await Promise.allSettled(loads.current.values());
+      const { active, current } = view.current;
+      const likely = current.filter((t) => !t.items && t.key !== active?.key);
+      for (const { id } of likely.slice(0, 3)) await preload(id);
+    });
+    return () => cancelIdleCallback(idle);
+  }, [booted]);
 
   const onSelect = useHandler((id: string) =>
     select(visible.find((t) => t.id === id)!),
   );
+  const onPreload = useHandler(preload);
   const onArchive = useHandler((id: string, value: boolean) => {
     choose(id, value || Date.now());
     if (value) pin(id, false);
@@ -674,9 +774,11 @@ export default function App() {
   const onPin = useHandler(pin);
   const onDelete = useHandler(remove);
   const onSend = useHandler(send);
-  const onPrompt = useHandler((prompt: string) =>
-    patch(active!.id, (t) => ({ ...t, prompt })),
-  );
+  const onPrompt = useHandler((prompt: string) => {
+    // Typing in the thread shown while projects load opens it, so a later one can't take its place.
+    if (!activeKey) select(active!);
+    patch(active!.id, (t) => ({ ...t, prompt }));
+  });
   const onMerge = useHandler((message: string) =>
     mergeWorktree(active!, message),
   );
@@ -684,8 +786,14 @@ export default function App() {
   const onIsolate = useHandler((isolated: boolean) =>
     patch(active!.id, (t) => ({ ...t, isolated: isolated || undefined })),
   );
-  const onImages = useHandler((update: (images: Image[]) => Image[]) =>
-    patch(active!.id, (t) => ({ ...t, images: update(t.images ?? []) })),
+  // A pasted image can finish loading after a switch, so it names its thread.
+  const onImages = useHandler(
+    (update: (images: Image[]) => Image[], key: string) =>
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.key === key ? { ...t, images: update(t.images ?? []) } : t,
+        ),
+      ),
   );
   const onCancel = useHandler(() => {
     const { run } = active!;
@@ -759,6 +867,7 @@ export default function App() {
             onPin={onPin}
             activeId={active.id}
             onSelect={onSelect}
+            onPreload={onPreload}
             onNew={(cwd) => create(undefined, cwd)}
             onDelete={onDelete}
             error={error}
@@ -835,21 +944,27 @@ export default function App() {
                   </span>
                 </div>
               )}
-              <ChatThread
-                key={active.key}
-                thread={active}
-                running={busy(active)}
-                justFinished={finishedKey === active.key}
-                onSend={onSend}
-                onPrompt={onPrompt}
-                onMerge={onMerge}
-                onResolve={onResolve}
-                onIsolate={onIsolate}
-                onImages={onImages}
-                onCancel={onCancel}
-                onAnswer={onAnswer}
-                composer={composer}
-              />
+              {mounted.map((thread) => (
+                <Activity
+                  key={thread.key}
+                  mode={thread === active ? 'visible' : 'hidden'}
+                >
+                  <ChatThread
+                    thread={thread}
+                    running={busy(thread)}
+                    justFinished={finishedKey === thread.key}
+                    onSend={onSend}
+                    onPrompt={onPrompt}
+                    onMerge={onMerge}
+                    onResolve={onResolve}
+                    onIsolate={onIsolate}
+                    onImages={onImages}
+                    onCancel={onCancel}
+                    onAnswer={onAnswer}
+                    composer={composer}
+                  />
+                </Activity>
+              ))}
             </div>
           </Backlog>
         </Panel>

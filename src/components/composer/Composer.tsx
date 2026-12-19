@@ -207,6 +207,12 @@ export default memo(function Composer({
     };
   }, [cwd, partial]);
 
+  // Runs each time the thread is shown: every thread shares the choice, so another may have changed it.
+  useLayoutEffect(() => {
+    setChoice(read('model', DEFAULT_MODEL));
+    composer.current?.focus();
+  }, []);
+
   useLayoutEffect(() => {
     if (nextCaret.current === undefined) return;
     composer.current?.setSelectionRange(nextCaret.current, nextCaret.current);
@@ -363,7 +369,6 @@ export default memo(function Composer({
           </div>
           <textarea
             ref={composer}
-            autoFocus
             role="combobox"
             aria-autocomplete="list"
             aria-expanded={options > 0}

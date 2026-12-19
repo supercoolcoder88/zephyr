@@ -162,6 +162,7 @@ function options(cwd?: string): Options {
     permissionMode: 'default',
     // Lets a session switch to bypassPermissions later.
     allowDangerouslySkipPermissions: true,
+    includePartialMessages: true,
     extraArgs: { 'replay-user-messages': null },
   };
 }
@@ -293,6 +294,21 @@ function forward(target: WebContents, runId: string, message: SDKMessage) {
         });
       }
       break;
+    case 'stream_event': {
+      if (message.parent_tool_use_id) break;
+      const { event } = message;
+      if (
+        event.type === 'content_block_start' &&
+        event.content_block.type === 'text'
+      )
+        send(target, runId, { type: 'text-start' });
+      if (
+        event.type === 'content_block_delta' &&
+        event.delta.type === 'text_delta'
+      )
+        send(target, runId, { type: 'text-delta', text: event.delta.text });
+      break;
+    }
     case 'assistant': {
       const id = message.parent_tool_use_id;
       for (const output of blockEvents(message.message.content)) {

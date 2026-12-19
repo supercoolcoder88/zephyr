@@ -15,7 +15,6 @@ import {
   usePanelRef,
 } from 'react-resizable-panels';
 import type { BacklogEntry, BacklogEdit } from '../../agent-types';
-import TerminalDialog from '../terminal/TerminalDialog';
 import Button from '../ui/Button';
 
 export const backlogType = 'application/x-zephyr-backlog';
@@ -52,9 +51,12 @@ export default function Backlog({ cwd, onDragging, children }: Props) {
   const [renaming, setRenaming] = useState<string>();
   const [showDone, setShowDone] = useState(false);
   const [terminal, setTerminal] = useState(false);
+  // Loaded on first open to keep xterm out of launch; React.lazy would delay that open by 300ms.
+  const [TerminalDialog, setTerminalDialog] =
+    useState<typeof import('../terminal/TerminalDialog').default>();
   // The workspace whose shell this window started, so it can offer to kill it.
   const [shell, setShell] = useState<string>();
-  if (terminal && shell !== cwd) setShell(cwd);
+  if (terminal && TerminalDialog && shell !== cwd) setShell(cwd);
   const [dragKey, setDragKey] = useState<string>();
   const [over, setOver] = useState<{ key: string; side: 'before' | 'after' }>();
   const press = useRef({ x: 0, y: 0 });
@@ -118,6 +120,18 @@ export default function Backlog({ cwd, onDragging, children }: Props) {
       window.removeEventListener('keydown', onTerminalKey, true);
     };
   }, []);
+
+  useEffect(() => {
+    if (!terminal || TerminalDialog) return;
+    setError(undefined);
+    import('../terminal/TerminalDialog').then(
+      (module) => setTerminalDialog(() => module.default),
+      (err) => {
+        setError(message(err));
+        setTerminal(false);
+      },
+    );
+  }, [terminal, TerminalDialog]);
 
   useEffect(
     () =>
@@ -366,7 +380,7 @@ export default function Backlog({ cwd, onDragging, children }: Props) {
           </div>
         </section>
       </Panel>
-      {terminal && (
+      {terminal && TerminalDialog && (
         <TerminalDialog
           key={cwd}
           cwd={cwd}

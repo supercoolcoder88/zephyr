@@ -29,6 +29,9 @@ export interface Leftover {
 export type AgentEvent =
   | { type: 'session'; sessionId: string }
   | Output
+  // A text block begins, replacing any unfinished one; its finished text follows as an Output.
+  | { type: 'text-start' }
+  | { type: 'text-delta'; text: string }
   | { type: 'done'; ok: boolean; result: string }
   | { type: 'error'; message: string }
   | { type: 'state'; state: 'running' | 'idle' | 'requires_action' }
@@ -81,6 +84,7 @@ export type ThreadItem =
           | 'context'
           | 'answers'
           | 'patch'
+          | `text-${string}`
           | `subthread${string}`
           | `permission${string}`;
       }

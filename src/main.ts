@@ -28,6 +28,8 @@ const createWindow = () => {
   const mainWindow = new BrowserWindow({
     width: 800,
     height: 600,
+    // The dark theme's void, so the window doesn't flash white before the app draws.
+    backgroundColor: '#100F14',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
     },

@@ -41,12 +41,13 @@ interface Props {
   onIsolate(isolated: boolean): void;
   onMerge(message: string): void;
   onResolve(): void;
-  onImages(update: (images: Image[]) => Image[]): void;
+  onImages(update: (images: Image[]) => Image[], key: string): void;
   onAnswer(id: string, allow: boolean, answers?: Record<string, string>): void;
   composer: RefObject<HTMLTextAreaElement | null>;
 }
 
-export default function ChatThread({
+// Memoised, so an update to one thread doesn't re-render the others kept mounted.
+export default memo(function ChatThread({
   thread,
   running,
   justFinished,
@@ -64,6 +65,8 @@ export default function ChatThread({
   const scroller = useRef<HTMLDivElement>(null);
   // Follow new output only while the user is at the bottom.
   const pinned = useRef(true);
+  // Where the transcript was last scrolled to, by the user or by following.
+  const scrollTop = useRef(0);
   const [viewing, setViewing] = useState<string>();
   const [reviewing, setReviewing] = useState(false);
   // Stable, so the memoised composer doesn't re-render with the transcript.
@@ -84,9 +87,26 @@ export default function ChatThread({
     },
     [onSend],
   );
+  const updateImages = useCallback(
+    (update: (images: Image[]) => Image[]) => onImages(update, thread.key),
+    [onImages, thread.key],
+  );
   const follow = useCallback(() => {
     const el = scroller.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+    if (!el || !pinned.current) return;
+    el.scrollTop = el.scrollHeight;
+    scrollTop.current = el.scrollTop;
+  }, []);
+
+  // Runs each time the thread is shown and hidden, as App keeps recent ones mounted.
+  useLayoutEffect(() => {
+    // Output that arrived while hidden would otherwise make the restored position look scrolled up.
+    follow();
+    return () => {
+      setQuote(undefined);
+      setViewing(undefined);
+      setReviewing(false);
+    };
   }, []);
 
   // The composer grows and expands, so keep the newest message in view as the transcript shrinks.
@@ -152,13 +172,19 @@ export default function ChatThread({
         onScroll={(e) => {
           const el = e.currentTarget;
           setQuote(undefined);
+          // A scroll just before a switch is reported once hidden, when every size is 0.
+          if (!el.scrollHeight) return;
+          // Streaming follows every frame, so even a small scroll up has to let go; rounding can leave over 1px at the bottom.
+          const up = el.scrollTop < scrollTop.current;
+          scrollTop.current = el.scrollTop;
           pinned.current =
-            el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+            el.scrollHeight - el.scrollTop - el.clientHeight < (up ? 2 : 48);
         }}
         className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-6"
       >
         <Transcript
           items={thread.items}
+          streaming={thread.streaming}
           subthreads={thread.subthreads}
           permissions={thread.permissions}
           queued={thread.queued}
@@ -230,7 +256,7 @@ export default function ChatThread({
           prompt={prompt}
           onPrompt={onPrompt}
           images={thread.images ?? noImages}
-          onImages={onImages}
+          onImages={updateImages}
           onSend={send}
           onCancel={onCancel}
           composer={composer}
@@ -238,10 +264,11 @@ export default function ChatThread({
       )}
     </section>
   );
-}
+});
 
 interface TranscriptProps {
   items?: ThreadItem[];
+  streaming?: string;
   subthreads?: Subthread[];
   permissions?: PermissionRequest[];
   queued?: Thread['queued'];
@@ -257,7 +284,8 @@ interface TranscriptProps {
 
 // Memoised apart from the composer, so typing doesn't re-render the transcript.
 const Transcript = memo(function Transcript({
-  items = [],
+  items: loaded,
+  streaming,
   subthreads = [],
   permissions = [],
   queued,
@@ -271,6 +299,14 @@ const Transcript = memo(function Transcript({
 }: TranscriptProps) {
   const [expanded, setExpanded] = useState<number[]>([]);
   const [listed, setListed] = useState<number[]>([]);
+  // The unfinished text sits where its finished item will go, so that item reuses its DOM.
+  const items = useMemo(
+    (): ThreadItem[] => [
+      ...(loaded ?? []),
+      ...(streaming ? [{ type: 'text' as const, text: streaming }] : []),
+    ],
+    [loaded, streaming],
+  );
   const turns = groupTurns(items);
   // A long thread paints its newest turns first and renders the rest after.
   const [all, setAll] = useState(false);
@@ -286,10 +322,14 @@ const Transcript = memo(function Transcript({
 
   useLayoutEffect(onGrow, [
     items.length,
+    streaming,
     shown.length,
     permissions.length,
     queued?.length,
   ]);
+
+  // Blank until the transcript loads, so the empty screen doesn't flash.
+  if (!loaded) return null;
 
   return turns.length === 0 ? (
     <div className="flex h-full flex-col items-center justify-center gap-2">

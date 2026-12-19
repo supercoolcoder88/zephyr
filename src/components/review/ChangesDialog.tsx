@@ -1,6 +1,16 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 import type { FileChange } from '../../agent-types';
 import { read, write } from '../../storage';
+import { diffCap } from '../chat/Item';
 import Button from '../ui/Button';
 import useDismiss from '../ui/useDismiss';
 
@@ -13,6 +23,14 @@ interface Props {
   onComment(text: string): void;
   onMerge(message: string): void;
   onClose(): void;
+}
+
+// Rows are indices into one hunk of one file; shift-click extends within it.
+interface Selection {
+  path: string;
+  hunk: number;
+  from: number;
+  to: number;
 }
 
 // Kept per worktree so closing the dialog doesn't lose them.
@@ -51,14 +69,7 @@ export default function ChangesDialog({
 }: Props) {
   const [files, setFiles] = useState<FileChange[]>();
   const [error, setError] = useState<string>();
-  // Rows are indices into one hunk of one file; shift-click extends within it.
-  const [selection, setSelection] = useState<{
-    path: string;
-    hunk: number;
-    from: number;
-    to: number;
-  }>();
-  const [discarding, setDiscarding] = useState<string>();
+  const [selection, setSelection] = useState<Selection>();
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -81,38 +92,15 @@ export default function ChangesDialog({
     if (!running) load();
   }, [worktree, running]);
 
-  function discard(path: string) {
-    if (discarding !== path) return setDiscarding(path);
-    setDiscarding(undefined);
-    setError(undefined);
-    if (selection?.path === path) setSelection(undefined);
-    window.agent.discardFile(cwd, worktree, path).then(load, report);
-  }
-
-  function select(path: string, hunk: number, row: number, extend: boolean) {
-    const same = selection?.path === path && selection.hunk === hunk;
-    setSelection(
-      extend && same
-        ? {
-            path,
-            hunk,
-            from: Math.min(selection.from, row),
-            to: Math.max(selection.to, row),
-          }
-        : { path, hunk, from: row, to: row },
-    );
-  }
-
-  function sendComment(file: FileChange, comment: string) {
-    const { hunk, from, to } = selection!;
-    const rows = numbered(file)[hunk].slice(from, to + 1);
-    const [first, last] = [rows[0].n, rows.at(-1)!.n];
-    const lines = first === last ? `line ${first}` : `lines ${first}-${last}`;
-    onComment(
-      `Review comment on ${file.path} (${lines}):\n\n\`\`\`diff\n${rows.map((r) => r.text).join('\n')}\n\`\`\`\n\n${comment.trim()}`,
-    );
-    setSelection(undefined);
-  }
+  // Stable, so selecting a line doesn't re-render every file.
+  const discard = useCallback(
+    (path: string) => {
+      setError(undefined);
+      setSelection((s) => (s?.path === path ? undefined : s));
+      window.agent.discardFile(cwd, worktree, path).then(load, report);
+    },
+    [cwd, worktree],
+  );
 
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center bg-void/80 p-12">
@@ -176,83 +164,16 @@ export default function ChangesDialog({
                 className="min-w-0 flex-1 space-y-4 overflow-y-auto p-4"
               >
                 {files.map((f) => (
-                  <section
+                  <FileDiff
                     key={f.path}
-                    data-path={f.path}
-                    aria-label={f.path}
-                    className="border border-code-line bg-code-bg text-2xs text-code-fg [contain-intrinsic-size:auto_240px] [content-visibility:auto]"
-                  >
-                    <header className="flex items-center gap-2 border-b border-code-line px-3 py-1">
-                      <span className="shrink-0 text-mute">
-                        {statusLetter[f.status]}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate select-text">
-                        {f.path}
-                      </span>
-                      <Button
-                        variant="destructive"
-                        aria-label={
-                          discarding === f.path
-                            ? `Confirm discard ${f.path}`
-                            : `Discard ${f.path}`
-                        }
-                        onMouseLeave={() => setDiscarding(undefined)}
-                        onClick={() => discard(f.path)}
-                      >
-                        {discarding === f.path ? '[ CONFIRM ]' : '[ DISCARD ]'}
-                      </Button>
-                    </header>
-                    {f.binary || !f.hunks.length ? (
-                      <p className="px-3 py-1 text-code-punct">
-                        {f.binary ? 'Binary file' : 'Mode changed'}
-                      </p>
-                    ) : (
-                      <pre
-                        aria-label="Diff"
-                        className="divide-y divide-code-line overflow-x-auto"
-                      >
-                        {numbered(f).map((rows, h) => (
-                          <div key={h} className="w-max min-w-full py-1">
-                            {rows.map((r, i) => {
-                              const picked =
-                                selection?.path === f.path &&
-                                selection.hunk === h &&
-                                i >= selection.from &&
-                                i <= selection.to;
-                              return (
-                                <Fragment key={i}>
-                                  <div
-                                    data-selected={picked || undefined}
-                                    className={`flex data-selected:bg-line-strong ${lineColor[r.text[0] as '-']}`}
-                                  >
-                                    <button
-                                      type="button"
-                                      aria-label={`Select ${r.text[0] === '-' ? 'old ' : ''}line ${r.n}`}
-                                      onClick={(e) =>
-                                        select(f.path, h, i, e.shiftKey)
-                                      }
-                                      className="w-10 shrink-0 pr-3 text-right text-code-punct hover:text-code-fg"
-                                    >
-                                      {r.n}
-                                    </button>
-                                    <span className="pr-3 select-text">
-                                      {r.text}
-                                    </span>
-                                  </div>
-                                  {picked && i === selection.to && (
-                                    <CommentForm
-                                      onSend={(text) => sendComment(f, text)}
-                                      onCancel={() => setSelection(undefined)}
-                                    />
-                                  )}
-                                </Fragment>
-                              );
-                            })}
-                          </div>
-                        ))}
-                      </pre>
-                    )}
-                  </section>
+                    file={f}
+                    selection={
+                      selection?.path === f.path ? selection : undefined
+                    }
+                    onSelect={setSelection}
+                    onComment={onComment}
+                    onDiscard={discard}
+                  />
                 ))}
               </div>
             </>
@@ -271,6 +192,162 @@ export default function ChangesDialog({
     </div>
   );
 }
+
+// Memoised and given only its own selection, so selecting a line leaves the other files alone.
+const FileDiff = memo(function FileDiff({
+  file,
+  selection,
+  onSelect,
+  onComment,
+  onDiscard,
+}: {
+  file: FileChange;
+  selection?: Selection;
+  onSelect: Dispatch<SetStateAction<Selection | undefined>>;
+  onComment(text: string): void;
+  onDiscard(path: string): void;
+}) {
+  const { path } = file;
+  const [all, setAll] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const hunks = numbered(file);
+  const total = hunks.reduce((sum, rows) => sum + rows.length, 0);
+  let room = all ? total : diffCap;
+
+  const select = useCallback(
+    (hunk: number, row: number, extend: boolean) =>
+      onSelect((s) =>
+        extend && s?.path === path && s.hunk === hunk
+          ? { ...s, from: Math.min(s.from, row), to: Math.max(s.to, row) }
+          : { path, hunk, from: row, to: row },
+      ),
+    [path, onSelect],
+  );
+
+  function discard() {
+    setDiscarding(!discarding);
+    if (discarding) onDiscard(path);
+  }
+
+  function sendComment(comment: string) {
+    const { hunk, from, to } = selection!;
+    const rows = hunks[hunk].slice(from, to + 1);
+    const [first, last] = [rows[0].n, rows.at(-1)!.n];
+    const lines = first === last ? `line ${first}` : `lines ${first}-${last}`;
+    onComment(
+      `Review comment on ${path} (${lines}):\n\n\`\`\`diff\n${rows.map((r) => r.text).join('\n')}\n\`\`\`\n\n${comment.trim()}`,
+    );
+    onSelect(undefined);
+  }
+
+  return (
+    <section
+      data-path={path}
+      aria-label={path}
+      className="border border-code-line bg-code-bg text-2xs text-code-fg [contain-intrinsic-size:auto_240px] [content-visibility:auto]"
+    >
+      <header className="flex items-center gap-2 border-b border-code-line px-3 py-1">
+        <span className="shrink-0 text-mute">{statusLetter[file.status]}</span>
+        <span className="min-w-0 flex-1 truncate select-text">{path}</span>
+        <Button
+          variant="destructive"
+          aria-label={
+            discarding ? `Confirm discard ${path}` : `Discard ${path}`
+          }
+          onMouseLeave={() => setDiscarding(false)}
+          onClick={discard}
+        >
+          {discarding ? '[ CONFIRM ]' : '[ DISCARD ]'}
+        </Button>
+      </header>
+      {file.binary || !hunks.length ? (
+        <p className="px-3 py-1 text-code-punct">
+          {file.binary ? 'Binary file' : 'Mode changed'}
+        </p>
+      ) : (
+        <pre
+          aria-label="Diff"
+          className="divide-y divide-code-line overflow-x-auto"
+        >
+          {hunks.map((hunk, h) => {
+            const rows = hunk.slice(0, room);
+            room -= rows.length;
+            if (!rows.length) return null;
+            return (
+              <div key={h} className="w-max min-w-full py-1">
+                {rows.map((r, i) => {
+                  const picked =
+                    selection?.hunk === h &&
+                    i >= selection.from &&
+                    i <= selection.to;
+                  return (
+                    <Fragment key={i}>
+                      <Line
+                        text={r.text}
+                        n={r.n}
+                        hunk={h}
+                        row={i}
+                        picked={picked}
+                        onSelect={select}
+                      />
+                      {picked && i === selection.to && (
+                        <CommentForm
+                          onSend={sendComment}
+                          onCancel={() => onSelect(undefined)}
+                        />
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </pre>
+      )}
+      {!all && total > diffCap && (
+        <div className="border-t border-code-line px-3 py-1">
+          <Button onClick={() => setAll(true)}>
+            [ SHOW ALL {total} LINES ]
+          </Button>
+        </div>
+      )}
+    </section>
+  );
+});
+
+// Memoised so a selection re-renders only the lines it adds or drops.
+const Line = memo(function Line({
+  text,
+  n,
+  hunk,
+  row,
+  picked,
+  onSelect,
+}: {
+  text: string;
+  n: number;
+  hunk: number;
+  row: number;
+  picked: boolean;
+  onSelect(hunk: number, row: number, extend: boolean): void;
+}) {
+  return (
+    <div
+      data-selected={picked || undefined}
+      className={`flex data-selected:bg-line-strong ${lineColor[text[0] as '-']}`}
+    >
+      <button
+        type="button"
+        aria-label={`Select ${text[0] === '-' ? 'old ' : ''}line ${n}`}
+        onClick={(e) => onSelect(hunk, row, e.shiftKey)}
+        className="w-10 shrink-0 pr-3 text-right text-code-punct hover:text-code-fg"
+      >
+        {n}
+      </button>
+      <span className="pr-3 select-text">{text}</span>
+    </div>
+  );
+});
 
 // Holds its own text so typing re-renders the form, not the whole diff.
 function CommentForm({

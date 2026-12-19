@@ -36,6 +36,7 @@ interface Props {
   onPin(id: string, value: boolean): void;
   activeId: string;
   onSelect(id: string): void;
+  onPreload(id: string): void;
   onNew(cwd?: string): void;
   onDelete(id: string, discard?: boolean): void;
   error?: string;
@@ -67,6 +68,7 @@ export default function Sidebar({
   onPin,
   activeId,
   onSelect,
+  onPreload,
   onNew,
   onDelete,
   error,
@@ -135,6 +137,7 @@ export default function Sidebar({
       isPinned={thread.id in pinned}
       isArchived={isArchived}
       onSelect={onSelect}
+      onPreload={onPreload}
       onPin={onPin}
       onArchive={onArchive}
       onDelete={onDelete}
@@ -259,6 +262,7 @@ interface RowProps {
   isPinned: boolean;
   isArchived: boolean;
   onSelect(id: string): void;
+  onPreload(id: string): void;
   onPin(id: string, value: boolean): void;
   onArchive(id: string, value: boolean): void;
   onDelete(id: string, discard?: boolean): void;
@@ -274,6 +278,7 @@ const Row = memo(function Row({
   isPinned,
   isArchived,
   onSelect,
+  onPreload,
   onPin,
   onArchive,
   onDelete,
@@ -281,6 +286,7 @@ const Row = memo(function Row({
 }: RowProps) {
   return (
     <div
+      onMouseEnter={() => onPreload(thread.id)}
       onMouseLeave={() => onConfirm(undefined)}
       onKeyDown={(e) => e.key === 'Escape' && onConfirm(undefined)}
       onBlur={(e) =>
