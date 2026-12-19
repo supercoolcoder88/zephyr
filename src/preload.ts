@@ -36,19 +36,27 @@ const agent: AgentApi = {
   interrupt: (runId) => ipcRenderer.invoke('agent:interrupt', runId),
   close: (runId) => ipcRenderer.invoke('agent:close', runId),
   usage: () => ipcRenderer.invoke('agent:usage'),
-  listThreads: (cwd) => ipcRenderer.invoke('threads:list', cwd),
+  listThreads: (cwd, merged) => ipcRenderer.invoke('threads:list', cwd, merged),
   threadInfo: (sessionId, cwd, worktree) =>
     ipcRenderer.invoke('threads:info', sessionId, cwd, worktree),
   loadThread: (sessionId, cwd) =>
     ipcRenderer.invoke('threads:load', sessionId, cwd),
-  deleteThread: (sessionId, cwd, worktree) =>
-    ipcRenderer.invoke('threads:delete', sessionId, cwd, worktree),
+  deleteThread: (sessionId, cwd, worktree, discard) =>
+    ipcRenderer.invoke('threads:delete', sessionId, cwd, worktree, discard),
   branch: (cwd) => ipcRenderer.invoke('git:branch', cwd),
   createWorktree: (cwd, name, setup) =>
     ipcRenderer.invoke('git:worktree', cwd, name, setup),
   setupCommand: (cwd) => ipcRenderer.invoke('git:setup', cwd),
   mergeWorktree: (cwd, worktree, message) =>
     ipcRenderer.invoke('git:merge', cwd, worktree, message),
+  changes: (cwd, worktree) => ipcRenderer.invoke('git:changes', cwd, worktree),
+  discardFile: (cwd, worktree, file) =>
+    ipcRenderer.invoke('git:discard', cwd, worktree, file),
+  runTests: (cwd, worktree, command) =>
+    ipcRenderer.invoke('git:test', cwd, worktree, command),
+  removeWorktree: (cwd, target, discard) =>
+    ipcRenderer.invoke('git:remove', cwd, target, discard),
+  sweepWorktrees: (cwd, inUse) => ipcRenderer.invoke('git:sweep', cwd, inUse),
   onEvent: (listener) => {
     const handler = (_: IpcRendererEvent, runId: string, event: AgentEvent) =>
       listener(runId, event);

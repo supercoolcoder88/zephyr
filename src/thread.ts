@@ -63,6 +63,10 @@ export interface Thread {
   branch?: string;
   // The last merge into the workspace's branch hit conflicts.
   conflict?: true;
+  // The commit message last used to merge, reused when a merge is retried.
+  commit?: string;
+  // Merged and its worktree removed; kept read-only as a record of the work.
+  merged?: true;
 }
 
 export const busy = (thread: Thread) =>
@@ -73,8 +77,9 @@ export function threadState(thread: Thread): ThreadState {
   if (busy(thread)) return 'running';
   if (thread.draft && (thread.prompt?.trim() || thread.images?.length))
     return 'draft';
-  // Merging removes the worktree, so any thread still in one is unmerged.
-  return thread.status ?? (thread.worktree ? 'unmerged' : 'read');
+  return (
+    thread.status ?? (thread.worktree && !thread.merged ? 'unmerged' : 'read')
+  );
 }
 
 export function newThread(cwd: string): Thread {

@@ -181,6 +181,11 @@ const agent = {
   createWorktree: vi.fn(),
   mergeWorktree: vi.fn(),
   setupCommand: vi.fn(),
+  changes: vi.fn(),
+  discardFile: vi.fn(),
+  runTests: vi.fn(),
+  removeWorktree: vi.fn(),
+  sweepWorktrees: vi.fn(),
 };
 let catalogListener: (cwd: string) => void;
 const update = { check: vi.fn(), install: vi.fn() };
@@ -208,6 +213,9 @@ beforeEach(() => {
   agent.paths.mockResolvedValue({});
   agent.branch.mockResolvedValue('main');
   agent.setupCommand.mockResolvedValue(null);
+  agent.changes.mockResolvedValue([]);
+  agent.sweepWorktrees.mockResolvedValue([]);
+  agent.removeWorktree.mockResolvedValue(undefined);
   agent.catalog.mockResolvedValue({
     commands: [
       { name: 'compact', description: 'Summarize', argumentHint: '' },
@@ -269,7 +277,7 @@ const sidebarTitles = () =>
     .getAllByRole('button')
     .filter((b) => !b.closest('h2'))
     .map((b) => b.textContent)
-    .filter((t) => t && t !== '[ CONFIRM ]');
+    .filter((t) => t && t !== '[ CONFIRM ]' && t !== '[ DISCARD ]');
 
 const heading = () => screen.getByRole('heading', { level: 1 }).textContent;
 
@@ -370,7 +378,7 @@ it('opens the folder it was launched with as one empty draft', async () => {
   await screen.findByRole('navigation');
   history.replaceState(null, '', '/');
   expect(agent.pickWorkspace).not.toHaveBeenCalled();
-  expect(agent.listThreads).toHaveBeenCalledWith('/launched');
+  expect(agent.listThreads).toHaveBeenCalledWith('/launched', {});
   expect(sidebarTitles()).toEqual(['New thread']);
   expect(screen.getByText('NO MESSAGES YET')).toBeInTheDocument();
   expect(agent.loadThread).not.toHaveBeenCalled();
@@ -414,7 +422,7 @@ it('lists sessions, opens the newest folded to its answer and loads each thread 
       : [{ type: 'text', text: `body ${id}` }],
   );
   const user = await open();
-  expect(agent.listThreads).toHaveBeenCalledWith('/proj');
+  expect(agent.listThreads).toHaveBeenCalledWith('/proj', {});
   expect(sidebarTitles()).toEqual(['Newest', 'Older']);
   expect(heading()).toBe('Newest');
   expect(await screen.findByText('final answer')).toBeInTheDocument();
@@ -665,7 +673,12 @@ it('deletes threads after confirmation, moving to the next one or a fresh draft'
   expect(agent.deleteThread).not.toHaveBeenCalled();
 
   await remove(user, /Older/);
-  expect(agent.deleteThread).toHaveBeenCalledWith('a', '/proj', undefined);
+  expect(agent.deleteThread).toHaveBeenCalledWith(
+    'a',
+    '/proj',
+    undefined,
+    false,
+  );
   expect(JSON.parse(localStorage.getItem('context')!)).toEqual({ b: 50 });
   expect(sidebarTitles()).toEqual(['Newest', 'Oldest']);
   expect(heading()).toBe('Newest');
@@ -702,7 +715,12 @@ it('hides delete on the running thread and closes the live session of a deleted 
   expect(agent.close).not.toHaveBeenCalled();
   await remove(user, /Newest/);
   expect(agent.close).toHaveBeenCalledWith(runId);
-  expect(agent.deleteThread).toHaveBeenCalledWith('b', '/proj', undefined);
+  expect(agent.deleteThread).toHaveBeenCalledWith(
+    'b',
+    '/proj',
+    undefined,
+    false,
+  );
 });
 
 it('runs threads concurrently and routes events by run', async () => {
@@ -2248,10 +2266,10 @@ it('lists worktree sessions with the workspace, loading and deleting them in the
   expect(row(/Older/).getByLabelText('read')).toBeInTheDocument();
   expect(agent.loadThread).toHaveBeenCalledWith('b', tree);
   await remove(user, /Newest/);
-  expect(agent.deleteThread).toHaveBeenCalledWith('b', '/proj', tree);
+  expect(agent.deleteThread).toHaveBeenCalledWith('b', '/proj', tree, false);
 });
 
-it('merges an idle worktree thread from its branch label, retrying after an agent resolves conflicts', async () => {
+it('merges a worktree thread from its changes with an edited message, retrying with it after an agent resolves conflicts', async () => {
   const tree = '/proj/.zephyr/worktrees/x';
   agent.branch.mockImplementation(async (cwd: string) =>
     cwd === tree ? 'zephyr/x' : 'main',
@@ -2263,10 +2281,19 @@ it('merges an idle worktree thread from its branch label, retrying after an agen
   agent.mergeWorktree.mockRejectedValueOnce(new Error('CONFLICT (content)'));
   const user = await open();
   await user.click(
-    await screen.findByRole('button', { name: 'Merge zephyr/x' }),
+    await screen.findByRole('button', { name: 'Review zephyr/x' }),
   );
-  await user.click(screen.getByRole('button', { name: 'Confirm merge' }));
-  expect(agent.mergeWorktree).toHaveBeenCalledWith('/proj', tree, 'Newest');
+  const message = screen.getByRole('textbox', { name: 'Commit message' });
+  expect(message).toHaveValue('Newest');
+  await user.clear(message);
+  await user.type(message, 'Add the login page');
+  await user.click(screen.getByRole('button', { name: '[ MERGE ]' }));
+  expect(agent.mergeWorktree).toHaveBeenCalledWith(
+    '/proj',
+    tree,
+    'Add the login page',
+  );
+  expect(screen.queryByRole('dialog', { name: 'Changes' })).toBeNull();
   expect(await screen.findByText('CONFLICT (content)')).toBeInTheDocument();
   expect(sidebarTitles()).toEqual(['Newest', 'Older']);
 
@@ -2287,33 +2314,189 @@ it('merges an idle worktree thread from its branch label, retrying after an agen
     finishRun();
   });
   expect(agent.mergeWorktree).toHaveBeenCalledTimes(2);
-  expect(agent.deleteThread).toHaveBeenCalledWith('b', '/proj', tree);
-  expect(sidebarTitles()).toEqual(['Older']);
-  expect(screen.queryByRole('button', { name: /^Merge/ })).toBeNull();
+  expect(agent.mergeWorktree.mock.lastCall![2]).toBe('Add the login page');
+  expect(agent.deleteThread).not.toHaveBeenCalled();
+  expect(sidebarTitles()).toEqual(['Newest', 'Older']);
+  expect(row(/Newest/).queryByLabelText('unmerged')).toBeNull();
+  expect(screen.getByText('[ MERGED ]')).toBeInTheDocument();
+  expect(screen.queryByPlaceholderText('Ask the agent…')).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Review/ })).toBeNull();
+  expect(JSON.parse(localStorage.getItem('merged')!)).toEqual({ b: tree });
 });
 
-it('keeps the thread opened during a merge once the merge removes its own thread', async () => {
+it("keeps listing a merged thread from its removed worktree until it's deleted", async () => {
+  const tree = '/proj/.zephyr/worktrees/x';
+  localStorage.setItem('merged', JSON.stringify({ b: tree }));
+  agent.listThreads.mockResolvedValue([
+    { ...list[0], worktree: tree, branch: 'zephyr/x' },
+    list[1],
+  ]);
+  const user = await open();
+  expect(agent.listThreads).toHaveBeenCalledWith('/proj', { b: tree });
+  expect(row(/Newest/).getByLabelText('read')).toBeInTheDocument();
+  expect(agent.loadThread).toHaveBeenCalledWith('b', tree);
+  expect(screen.getByText('[ MERGED ]')).toBeInTheDocument();
+  await remove(user, /Newest/);
+  expect(agent.deleteThread).toHaveBeenCalledWith('b', '/proj', tree, false);
+  expect(JSON.parse(localStorage.getItem('merged')!)).toEqual({});
+});
+
+it("reviews a worktree's changes: discarding a file, commenting on lines and running the tests", async () => {
   const tree = '/proj/.zephyr/worktrees/x';
   agent.branch.mockImplementation(async (cwd: string) =>
     cwd === tree ? 'zephyr/x' : 'main',
   );
   agent.listThreads.mockResolvedValue([
-    { ...withOldest[0], worktree: tree, branch: 'zephyr/x' },
-    ...withOldest.slice(1),
+    { ...list[0], worktree: tree, branch: 'zephyr/x' },
+    list[1],
   ]);
-  let merged!: () => void;
-  agent.mergeWorktree.mockReturnValue(
-    new Promise<void>((resolve) => (merged = resolve)),
-  );
+  const files = [
+    {
+      path: 'src/a.ts',
+      status: 'modified',
+      binary: false,
+      hunks: [
+        {
+          oldStart: 10,
+          newStart: 10,
+          lines: [' keep', '-old', '+new', '+more'],
+        },
+      ],
+    },
+    { path: 'logo.png', status: 'added', binary: true, hunks: [] },
+  ];
+  agent.changes.mockResolvedValue(files);
+  agent.discardFile.mockResolvedValue(undefined);
+  agent.runTests.mockResolvedValueOnce({ ok: false, output: '1 failed' });
+  agent.runTests.mockResolvedValueOnce({ ok: true, output: '' });
   const user = await open();
   await user.click(
-    await screen.findByRole('button', { name: 'Merge zephyr/x' }),
+    await screen.findByRole('button', { name: 'Review zephyr/x' }),
   );
-  await user.click(screen.getByRole('button', { name: 'Confirm merge' }));
-  await user.click(screen.getByRole('button', { name: /Oldest/ }));
-  await act(async () => merged());
-  expect(sidebarTitles()).toEqual(['Older', 'Oldest']);
-  expect(heading()).toBe('Oldest');
+  const dialog = within(screen.getByRole('dialog', { name: 'Changes' }));
+  expect(agent.changes).toHaveBeenCalledWith('/proj', tree);
+  const nav = within(await dialog.findByRole('navigation'));
+  expect(nav.getAllByRole('button').map((b) => b.textContent)).toEqual([
+    'Msrc/a.ts',
+    'Alogo.png',
+  ]);
+  expect(dialog.getByText('Binary file')).toBeInTheDocument();
+
+  await user.click(dialog.getByRole('button', { name: 'Select old line 11' }));
+  await user.keyboard('{Shift>}');
+  await user.click(dialog.getByRole('button', { name: 'Select line 12' }));
+  await user.keyboard('{/Shift}');
+  await user.type(
+    dialog.getByRole('textbox', { name: 'Review comment' }),
+    'Keep the old name{Enter}',
+  );
+  expect(agent.send.mock.lastCall!.slice(1, 5)).toEqual([
+    'Review comment on src/a.ts (lines 11-12):\n\n```diff\n-old\n+new\n+more\n```\n\nKeep the old name',
+    [],
+    tree,
+    'b',
+  ]);
+  expect(dialog.queryByRole('textbox', { name: 'Review comment' })).toBeNull();
+  expect(dialog.getByRole('button', { name: '[ MERGE ]' })).toBeDisabled();
+  await act(async () => finishRun());
+  expect(agent.changes).toHaveBeenCalledTimes(2);
+
+  agent.changes.mockResolvedValue(files.slice(1));
+  await user.click(dialog.getByRole('button', { name: 'Discard src/a.ts' }));
+  expect(agent.discardFile).not.toHaveBeenCalled();
+  await user.click(
+    dialog.getByRole('button', { name: 'Confirm discard src/a.ts' }),
+  );
+  expect(agent.discardFile).toHaveBeenCalledWith('/proj', tree, 'src/a.ts');
+  await vi.waitFor(() =>
+    expect(dialog.queryByRole('region', { name: 'src/a.ts' })).toBeNull(),
+  );
+
+  await user.type(
+    dialog.getByRole('textbox', { name: 'Test command' }),
+    'npm test{Enter}',
+  );
+  expect(agent.runTests).toHaveBeenCalledWith('/proj', tree, 'npm test');
+  expect(await dialog.findByRole('status')).toHaveTextContent('FAIL');
+  expect(dialog.getByText('1 failed')).toBeInTheDocument();
+  expect(JSON.parse(localStorage.getItem('test')!)).toEqual({
+    '/proj': 'npm test',
+  });
+  await user.click(dialog.getByRole('button', { name: '[ RUN TESTS ]' }));
+  await vi.waitFor(() =>
+    expect(dialog.getByRole('status')).toHaveTextContent('PASS'),
+  );
+  expect(dialog.queryByText('1 failed')).toBeNull();
+
+  await user.click(dialog.getByRole('button', { name: '[ CLOSE ]' }));
+  expect(screen.queryByRole('dialog', { name: 'Changes' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Review zephyr/x' }));
+  expect(
+    await screen.findByRole('textbox', { name: 'Test command' }),
+  ).toHaveValue('npm test');
+  expect(screen.getByRole('status')).toHaveTextContent('PASS');
+});
+
+it("offers to discard a thread whose worktree holds unmerged work, and removes a draft's worktree", async () => {
+  const tree = '/proj/.zephyr/worktrees/x';
+  agent.listThreads.mockResolvedValue([
+    { ...list[0], worktree: tree, branch: 'zephyr/x' },
+    list[1],
+  ]);
+  agent.deleteThread.mockRejectedValueOnce(
+    new Error('zephyr/x has unmerged work: uncommitted changes'),
+  );
+  const user = await open();
+  await remove(user, /Newest/);
+  expect(
+    await screen.findByText('zephyr/x has unmerged work: uncommitted changes'),
+  ).toBeInTheDocument();
+  expect(sidebarTitles()).toEqual(['Newest', 'Older']);
+  await user.click(row(/Newest/).getByRole('button', { name: '[ DISCARD ]' }));
+  expect(agent.deleteThread).toHaveBeenLastCalledWith('b', '/proj', tree, true);
+  await vi.waitFor(() => expect(sidebarTitles()).toEqual(['Older']));
+
+  const draft = '/proj/.zephyr/worktrees/abc';
+  agent.createWorktree.mockResolvedValue({ path: draft, branch: 'zephyr/abc' });
+  agent.send.mockRejectedValueOnce(new Error('could not start'));
+  await user.click(screen.getByRole('button', { name: 'New in proj' }));
+  await user.click(screen.getByRole('button', { name: 'main' }));
+  await user.click(screen.getByRole('menuitemradio', { name: 'New worktree' }));
+  await sendPrompt(user, 'go');
+  expect(await screen.findByText('could not start')).toBeInTheDocument();
+  await remove(user, /go/);
+  expect(agent.removeWorktree).toHaveBeenCalledWith(
+    '/proj',
+    { worktree: draft },
+    false,
+  );
+});
+
+it('sweeps stale worktrees when a project opens and lists the ones holding work in settings', async () => {
+  const tree = '/proj/.zephyr/worktrees/x';
+  agent.listThreads.mockResolvedValue([
+    { ...list[0], worktree: tree, branch: 'zephyr/x' },
+    list[1],
+  ]);
+  agent.sweepWorktrees.mockResolvedValue([
+    { branch: 'zephyr/old', reason: '2 commits not merged' },
+  ]);
+  const user = await open();
+  expect(agent.sweepWorktrees).toHaveBeenCalledWith('/proj', [tree]);
+  await user.click(screen.getByRole('button', { name: 'Settings' }));
+  await user.click(screen.getByRole('button', { name: 'Workspace' }));
+  expect(await screen.findByText('zephyr/old')).toBeInTheDocument();
+  expect(screen.getByText('2 commits not merged')).toBeInTheDocument();
+  agent.sweepWorktrees.mockResolvedValue([]);
+  await user.click(screen.getByRole('button', { name: '[ DELETE ]' }));
+  expect(agent.removeWorktree).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button', { name: '[ CONFIRM ]' }));
+  expect(agent.removeWorktree).toHaveBeenCalledWith(
+    '/proj',
+    { branch: 'zephyr/old', reason: '2 commits not merged' },
+    true,
+  );
+  await vi.waitFor(() => expect(screen.queryByText('zephyr/old')).toBeNull());
 });
 
 it("suggests the workspace's lockfile install as worktree setup and saves an override per workspace", async () => {

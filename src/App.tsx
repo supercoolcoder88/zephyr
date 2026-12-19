@@ -37,6 +37,7 @@ const MAX_PROJECTS = 4;
 // plus loaded transcripts and render keys of listed threads.
 function merge(mine: Thread[], cwd: string, list: Listed): Thread[] {
   const saved = read<Record<string, number>>('context', {});
+  const merged = read<Record<string, string>>('merged', {});
   return [
     ...mine.filter(
       (t) => (t.draft || busy(t)) && !list.some((l) => l.id === t.id),
@@ -62,6 +63,8 @@ function merge(mine: Thread[], cwd: string, list: Listed): Thread[] {
         images: known?.images,
         context: known?.context ?? saved[id],
         conflict: known?.conflict,
+        commit: known?.commit,
+        ...(id in merged && { merged: true as const }),
       };
     }),
   ];
@@ -92,6 +95,8 @@ export default function App() {
   const [activeKey, setActiveKey] = useState<string>();
   const [finishedKey, setFinishedKey] = useState<string>();
   const [error, setError] = useState<string>();
+  // A thread whose delete was refused for unmerged work, offered again as a discard.
+  const [discardId, setDiscardId] = useState<string>();
   const [booted, setBooted] = useState(false);
   const [choices, setChoices] = useState<ArchiveChoices>(() =>
     read('archived', {}),
@@ -500,24 +505,32 @@ export default function App() {
     composer.current?.setSelectionRange(text.length, text.length);
   }
 
-  async function remove(id: string) {
+  async function remove(id: string, discard = false) {
     const thread = latest.current.find((t) => t.id === id)!;
     if (busy(thread)) return;
     setError(undefined);
+    setDiscardId(undefined);
     if (thread.run) await window.agent.close(thread.run.id);
-    if (!thread.draft) {
-      try {
-        await window.agent.deleteThread(id, thread.cwd, thread.worktree);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-        return;
-      }
+    const { cwd, worktree } = thread;
+    try {
+      if (!thread.draft)
+        await window.agent.deleteThread(id, cwd, worktree, discard);
+      // A draft whose session never started still owns the worktree made for it.
+      else if (worktree)
+        await window.agent.removeWorktree(cwd, { worktree }, discard);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message);
+      if (message.includes('unmerged work')) setDiscardId(id);
+      return;
     }
     setThreads((prev) => prev.filter((t) => t.id !== id));
     choose(id, undefined);
     pin(id, false);
     const { [id]: _, ...context } = read<Record<string, number>>('context', {});
     write('context', context);
+    const { [id]: __, ...merged } = read<Record<string, string>>('merged', {});
+    write('merged', merged);
     if (view.current.active?.key !== thread.key) return;
     const siblings = view.current.current.filter((t) => t.cwd === thread.cwd);
     const i = siblings.findIndex((t) => t.key === thread.key);
@@ -528,20 +541,27 @@ export default function App() {
     select(fresh);
   }
 
-  async function mergeWorktree(thread: Thread) {
+  async function mergeWorktree(
+    thread: Thread,
+    message = thread.commit ?? thread.title,
+  ) {
+    // Kept so a retry after resolving conflicts lands with the same message.
+    patch(thread.id, (t) => ({ ...t, commit: message }));
     try {
-      await window.agent.mergeWorktree(
-        thread.cwd,
-        thread.worktree!,
-        thread.title,
-      );
+      await window.agent.mergeWorktree(thread.cwd, thread.worktree!, message);
     } catch (err) {
       report(thread.id)(err);
       if (String(err).includes('CONFLICT'))
         patch(thread.id, (t) => ({ ...t, conflict: true }));
       return;
     }
-    await remove(thread.id);
+    // Merged sessions live in the removed worktree's folder, which git no longer lists.
+    write('merged', {
+      ...read<Record<string, string>>('merged', {}),
+      [thread.id]: thread.worktree!,
+    });
+    if (thread.run) await window.agent.close(thread.run.id);
+    patch(thread.id, (t) => ({ ...t, merged: true, conflict: undefined }));
   }
 
   async function resolveConflict(thread: Thread) {
@@ -585,12 +605,22 @@ export default function App() {
   }
 
   async function load(cwd: string) {
-    const list = await window.agent.listThreads(cwd);
-    const mine = merge(
-      latest.current.filter((t) => t.cwd === cwd),
+    const list = await window.agent.listThreads(
       cwd,
-      list,
+      read<Record<string, string>>('merged', {}),
     );
+    const known = latest.current.filter((t) => t.cwd === cwd);
+    // Only while nothing is open there, so a worktree still being made for a draft is never swept.
+    if (!known.length)
+      window.agent
+        .sweepWorktrees(
+          cwd,
+          list.flatMap((t) => (t.worktree ? [t.worktree] : [])),
+        )
+        .catch((err) =>
+          setError(err instanceof Error ? err.message : String(err)),
+        );
+    const mine = merge(known, cwd, list);
     const loaded = mine.length ? mine : [newThread(cwd)];
     setThreads((prev) => [...prev.filter((t) => t.cwd !== cwd), ...loaded]);
     return loaded;
@@ -647,7 +677,9 @@ export default function App() {
   const onPrompt = useHandler((prompt: string) =>
     patch(active!.id, (t) => ({ ...t, prompt })),
   );
-  const onMerge = useHandler(() => mergeWorktree(active!));
+  const onMerge = useHandler((message: string) =>
+    mergeWorktree(active!, message),
+  );
   const onResolve = useHandler(() => resolveConflict(active!));
   const onIsolate = useHandler((isolated: boolean) =>
     patch(active!.id, (t) => ({ ...t, isolated: isolated || undefined })),
@@ -730,6 +762,7 @@ export default function App() {
             onNew={(cwd) => create(undefined, cwd)}
             onDelete={onDelete}
             error={error}
+            discardId={discardId}
             permission={permission}
             onPermission={(next) => {
               setPermission(next);

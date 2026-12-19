@@ -47,7 +47,7 @@ import type {
 // external to the Vite bundle and is loaded lazily on first use.
 const loadSdk = () => import('@anthropic-ai/claude-agent-sdk');
 
-const git = (cwd: string, ...args: string[]) =>
+export const git = (cwd: string, ...args: string[]) =>
   promisify(execFile)('git', ['-C', cwd, ...args]).then(
     (r) => r.stdout.trim(),
     (err) => {
@@ -56,7 +56,69 @@ const git = (cwd: string, ...args: string[]) =>
       );
     },
   );
-const worktrees = (cwd: string) => path.join(cwd, '.zephyr', 'worktrees');
+export const worktrees = (cwd: string) =>
+  path.join(cwd, '.zephyr', 'worktrees');
+export const ownWorktree = (cwd: string, worktree: string) =>
+  worktree.startsWith(worktrees(cwd) + path.sep);
+
+// Worktrees still being set up, which no thread knows about yet.
+export const creating = new Set<string>();
+
+// Runs a user's command in a login shell; a failure keeps the end of its output.
+export const shell = (command: string, cwd: string, lines = 20) =>
+  promisify(execFile)(process.env.SHELL ?? '/bin/sh', ['-lc', command], {
+    cwd,
+    maxBuffer: 64 * 1024 * 1024,
+  }).then(
+    () => ({ ok: true, output: '' }),
+    (err) => ({
+      ok: false,
+      output:
+        `${err.stdout ?? ''}${err.stderr ?? ''}`
+          .trim()
+          .split('\n')
+          .slice(-lines)
+          .join('\n') || err.message,
+    }),
+  );
+
+// The branch a worktree merges into: the one recorded when it was made, else whatever the workspace has checked out.
+export const baseOf = async (cwd: string, branch: string) =>
+  (await git(cwd, 'config', '--default', '', `branch.${branch}.zephyrBase`)) ||
+  'HEAD';
+
+// Removes a Zephyr worktree and its branch. Unless discarding, refuses when that would lose uncommitted changes or commits not on its base.
+export async function removeWork(
+  cwd: string,
+  { worktree, branch }: { worktree?: string; branch?: string },
+  discard: boolean,
+) {
+  const tree = worktree && existsSync(worktree) ? worktree : undefined;
+  if (tree && !ownWorktree(cwd, tree))
+    throw new Error('Only worktrees Zephyr created can be removed');
+  branch ??= tree && (await git(tree, 'branch', '--show-current'));
+  if (!discard) {
+    const dirty = tree && (await git(tree, 'status', '--porcelain'));
+    const ahead =
+      branch &&
+      Number(
+        await git(
+          cwd,
+          'rev-list',
+          '--count',
+          `${await baseOf(cwd, branch)}..${branch}`,
+        ),
+      );
+    if (dirty || ahead)
+      throw new Error(
+        `${branch || 'This worktree'} has unmerged work: ${dirty ? 'uncommitted changes' : `${ahead} commit${ahead === 1 ? '' : 's'} not merged`}`,
+      );
+  }
+  if (tree)
+    await git(cwd, 'worktree', 'remove', ...(discard ? ['--force'] : []), tree);
+  // Deleting the branch also drops the base recorded for it.
+  if (branch) await git(cwd, 'branch', '-D', branch);
+}
 
 // The install for the first lockfile found; Go and Rust share a global cache, so theirs only prefetch.
 const lockfiles = [
@@ -168,6 +230,24 @@ const sessions = new Map<
     busy(): void;
   }
 >();
+
+// Asks before quitting or updating stops running agents, and stops them if the user agrees.
+export function confirmStopAgents(window: BrowserWindow, action: string) {
+  const running = [...sessions.values()].filter((s) => !s.idle).length;
+  if (!running) return true;
+  const stop =
+    dialog.showMessageBoxSync(window, {
+      type: 'warning',
+      message: `${running} agent${running > 1 ? 's are' : ' is'} still running`,
+      detail: `${action} stops ${running > 1 ? 'them' : 'it'}.`,
+      buttons: [action, 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+    }) === 0;
+  // Stopped sessions no longer count as running, so the quit that follows doesn't ask again.
+  if (stop) for (const s of sessions.values()) s.close();
+  return stop;
+}
 
 function send(target: WebContents, runId: string, event: AgentEvent) {
   if (!target.isDestroyed()) target.send('agent:event', runId, event);
@@ -881,42 +961,35 @@ export function registerAgentIpc() {
         await writeFile(path.join(dir, '.gitignore'), '*\n');
       const branch = `zephyr/${name}`;
       const tree = path.join(dir, name);
-      await git(cwd, 'worktree', 'add', '-b', branch, tree);
-      // Ignored env files don't come with a checkout.
-      for (const f of await readdir(cwd))
-        if (f.startsWith('.env'))
-          await cp(path.join(cwd, f), path.join(tree, f), {
-            recursive: true,
-            force: false,
-          });
-      // Installs the worktree's own dependencies; a failure is reported, not fatal.
-      const command = setup || setupCommand(cwd);
-      if (!command) return { path: tree, branch };
-      const ran = await promisify(execFile)(
-        process.env.SHELL ?? '/bin/sh',
-        ['-lc', command],
-        { cwd: tree, maxBuffer: 64 * 1024 * 1024 },
-      ).then(
-        () => ({ ok: true, output: '' }),
-        (err) => ({
-          ok: false,
-          output:
-            `${err.stdout ?? ''}${err.stderr ?? ''}`
-              .trim()
-              .split('\n')
-              .slice(-20)
-              .join('\n') || err.message,
-        }),
-      );
-      return { path: tree, branch, setup: { command, ...ran } };
+      const base = await git(cwd, 'branch', '--show-current');
+      creating.add(tree);
+      try {
+        await git(cwd, 'worktree', 'add', '-b', branch, tree);
+        // Merging checks it, so switching branches meanwhile can't land the work elsewhere.
+        if (base) await git(cwd, 'config', `branch.${branch}.zephyrBase`, base);
+        // Ignored env files don't come with a checkout.
+        for (const f of await readdir(cwd))
+          if (f.startsWith('.env'))
+            await cp(path.join(cwd, f), path.join(tree, f), {
+              recursive: true,
+              force: false,
+            });
+        // Installs the worktree's own dependencies; a failure is reported, not fatal.
+        const command = setup || setupCommand(cwd);
+        if (!command) return { path: tree, branch };
+        const ran = await shell(command, tree);
+        return { path: tree, branch, setup: { command, ...ran } };
+      } finally {
+        creating.delete(tree);
+      }
     },
   );
 
-  // Squashes the worktree's work, committed or not, onto the workspace's branch, then removes it.
+  // Squashes the worktree's work, committed or not, onto the branch it was made from, then removes it.
   ipcMain.handle(
     'git:merge',
     async (_, cwd: string, worktree: string, message: string) => {
-      if (!worktree.startsWith(worktrees(cwd) + path.sep))
+      if (!ownWorktree(cwd, worktree))
         throw new Error('Only worktrees Zephyr created can be merged');
       const staged = () => git(cwd, 'diff', '--cached', '--name-only');
       if (await staged())
@@ -924,6 +997,15 @@ export function registerAgentIpc() {
           'Commit or unstage the staged changes on your branch first',
         );
       const branch = await git(worktree, 'branch', '--show-current');
+      const [base, current] = await Promise.all([
+        // Unset for worktrees made off a detached HEAD or by an older Zephyr.
+        git(cwd, 'config', '--default', '', `branch.${branch}.zephyrBase`),
+        git(cwd, 'branch', '--show-current'),
+      ]);
+      if (base && base !== current)
+        throw new Error(
+          `This worktree was made from ${base} but ${current || 'a detached HEAD'} is checked out. Switch to ${base} to merge.`,
+        );
       await git(worktree, 'add', '-A');
       if (await git(worktree, 'diff', '--cached', '--name-only'))
         await git(worktree, 'commit', '-m', message);
@@ -991,13 +1073,26 @@ export function registerAgentIpc() {
     },
   );
 
-  ipcMain.handle('threads:list', async (_, cwd: string) => {
-    const { listSessions } = await loadSdk();
-    const sessions = await listSessions({ dir: cwd });
-    return sessions
-      .sort((a, b) => b.lastModified - a.lastModified)
-      .map((s) => threadRow(s, cwd));
-  });
+  ipcMain.handle(
+    'threads:list',
+    async (_, cwd: string, merged: Record<string, string> = {}) => {
+      const { listSessions, getSessionInfo } = await loadSdk();
+      const listed = await listSessions({ dir: cwd });
+      // Git forgets a worktree once it's merged, so its session is read from the old folder.
+      const kept = await Promise.all(
+        Object.entries(merged)
+          .filter(
+            ([id, dir]) =>
+              dir.startsWith(worktrees(cwd) + path.sep) &&
+              !listed.some((s) => s.sessionId === id),
+          )
+          .map(([id, dir]) => getSessionInfo(id, { dir })),
+      );
+      return [...listed, ...kept.filter((s) => s !== undefined)]
+        .sort((a, b) => b.lastModified - a.lastModified)
+        .map((s) => threadRow(s, cwd));
+    },
+  );
 
   // Reads one session's file, so refreshing a thread after its turn doesn't re-read the whole project.
   ipcMain.handle(
@@ -1076,14 +1171,17 @@ export function registerAgentIpc() {
 
   ipcMain.handle(
     'threads:delete',
-    async (_, sessionId: string, cwd: string, worktree?: string) => {
+    async (
+      _,
+      sessionId: string,
+      cwd: string,
+      worktree?: string,
+      discard = false,
+    ) => {
       const { deleteSession } = await loadSdk();
-      // Only Zephyr's own worktrees are removed; their branch is kept so no commits are lost.
-      if (
-        worktree?.startsWith(worktrees(cwd) + path.sep) &&
-        existsSync(worktree)
-      )
-        await git(cwd, 'worktree', 'remove', worktree);
+      // A merged thread's worktree is already gone; other worktrees are left alone.
+      if (worktree && ownWorktree(cwd, worktree) && existsSync(worktree))
+        await removeWork(cwd, { worktree }, discard);
       // Already gone (or a retry after a partial delete) counts as deleted.
       await deleteSession(sessionId, { dir: worktree ?? cwd }).catch(
         (err: unknown) => {

@@ -8,7 +8,7 @@ interface Props {
   isolated: boolean;
   locked: boolean;
   onIsolate(isolated: boolean): void;
-  onMerge?: () => void;
+  onReview?: () => void;
 }
 
 export default function BranchPicker({
@@ -16,11 +16,10 @@ export default function BranchPicker({
   isolated,
   locked,
   onIsolate,
-  onMerge,
+  onReview,
 }: Props) {
   const [branch, setBranch] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
 
@@ -30,25 +29,20 @@ export default function BranchPicker({
   useDismiss(root, open, () => setOpen(false));
 
   if (!branch) return null;
-  // The branch label turns into a two-step merge on hover or focus.
-  if (locked && onMerge)
+  // The branch label reads [ REVIEW ] on hover or focus and opens the worktree's changes.
+  if (locked && onReview)
     return (
       <Button
         size="sm"
-        aria-label={confirming ? 'Confirm merge' : `Merge ${branch}`}
-        onMouseLeave={() => setConfirming(false)}
-        onBlur={() => setConfirming(false)}
-        onClick={() => {
-          if (confirming) onMerge();
-          setConfirming(!confirming);
-        }}
+        aria-label={`Review ${branch}`}
+        onClick={onReview}
         className="group max-w-32 shrink-0"
       >
         <span className="truncate group-hover:hidden group-focus-visible:hidden">
           {branch}
         </span>
         <span className="hidden group-hover:inline group-focus-visible:inline">
-          {confirming ? '[ CONFIRM ]' : '[ MERGE ]'}
+          [ REVIEW ]
         </span>
       </Button>
     );

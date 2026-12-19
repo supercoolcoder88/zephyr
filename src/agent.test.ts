@@ -96,6 +96,35 @@ it("refreshes one thread from its own session file, found in its worktree's fold
   expect(await invoke('threads:info', 'gone', '/proj')).toBeNull();
 });
 
+it("lists merged threads from their removed worktree's folder, skipping deleted ones and other projects'", async () => {
+  const tree = '/proj/.zephyr/worktrees/x';
+  sdk.listSessions.mockResolvedValue([session('a', 1)]);
+  sdk.getSessionInfo.mockImplementation(async (id: string) =>
+    id === 'm'
+      ? session('m', 2, { cwd: tree, gitBranch: 'zephyr/x' })
+      : undefined,
+  );
+  expect(
+    await invoke('threads:list', '/proj', {
+      m: tree,
+      gone: '/proj/.zephyr/worktrees/y',
+      elsewhere: '/other/.zephyr/worktrees/z',
+    }),
+  ).toEqual([
+    {
+      id: 'm',
+      title: 'Untitled',
+      createdAt: 2,
+      updatedAt: 2,
+      worktree: tree,
+      branch: 'zephyr/x',
+    },
+    { id: 'a', title: 'Untitled', createdAt: 1, updatedAt: 1 },
+  ]);
+  expect(sdk.getSessionInfo).toHaveBeenCalledTimes(2);
+  expect(sdk.getSessionInfo).toHaveBeenCalledWith('m', { dir: tree });
+});
+
 const message = (
   type: 'user' | 'assistant' | 'system',
   content: unknown,
@@ -246,7 +275,7 @@ it('deletes a session, treating a missing one as deleted', async () => {
   await expect(invoke('threads:delete', 'sid', '/proj')).rejects.toBe(error);
 });
 
-it('gives a thread its own ignored worktree and removes it on delete, keeping the branch', async () => {
+it('gives a thread its own ignored worktree, and on delete removes it and its branch unless that would lose work', async () => {
   const { execFileSync } = await import('node:child_process');
   const { existsSync } = await import('node:fs');
   const { mkdtemp, writeFile } = await import('node:fs/promises');
@@ -280,9 +309,8 @@ it('gives a thread its own ignored worktree and removes it on delete, keeping th
 
   await writeFile(path.join(tree, 'wip.txt'), 'x');
   await expect(invoke('threads:delete', 'sid', repo, tree)).rejects.toThrow(
-    /untracked/,
+    'zephyr/abc has unmerged work: uncommitted changes',
   );
-  expect(sdk.deleteSession).not.toHaveBeenCalled();
   git('-C', tree, 'add', '.');
   git(
     '-C',
@@ -296,11 +324,23 @@ it('gives a thread its own ignored worktree and removes it on delete, keeping th
     '-m',
     'wip',
   );
+  await expect(invoke('threads:delete', 'sid', repo, tree)).rejects.toThrow(
+    'zephyr/abc has unmerged work: 1 commit not merged',
+  );
+  expect(sdk.deleteSession).not.toHaveBeenCalled();
+  await writeFile(path.join(tree, 'more.txt'), 'x');
   sdk.deleteSession.mockResolvedValueOnce(undefined);
-  await invoke('threads:delete', 'sid', repo, tree);
+  await invoke('threads:delete', 'sid', repo, tree, true);
   expect(existsSync(tree)).toBe(false);
-  expect(git('branch', '--list', 'zephyr/abc')).toContain('zephyr/abc');
+  expect(git('branch', '--list', 'zephyr/abc')).toBe('');
   expect(sdk.deleteSession).toHaveBeenCalledWith('sid', { dir: tree });
+
+  const clean = path.join(repo, '.zephyr', 'worktrees', 'def');
+  await invoke('git:worktree', repo, 'def');
+  sdk.deleteSession.mockResolvedValueOnce(undefined);
+  await invoke('threads:delete', 'sid2', repo, clean);
+  expect(existsSync(clean)).toBe(false);
+  expect(git('branch', '--list', 'zephyr/def')).toBe('');
 });
 
 it('sets a worktree up with its env and setup command, then squash merges its work and removes it', async () => {
@@ -338,11 +378,18 @@ it('sets a worktree up with its env and setup command, then squash merges its wo
   );
   git('reset', '-q', 'staged.txt');
 
+  git('switch', '-q', '-c', 'other');
+  await expect(invoke('git:merge', repo, tree, 'Thread title')).rejects.toThrow(
+    'This worktree was made from main but other is checked out. Switch to main to merge.',
+  );
+  git('switch', '-q', 'main');
   await invoke('git:merge', repo, tree, 'Thread title');
   expect(git('log', '-1', '--format=%s')).toBe('Thread title');
   expect(await readFile(path.join(repo, 'a.txt'), 'utf8')).toBe('changed\n');
   expect(existsSync(tree)).toBe(false);
   expect(git('branch', '--list', 'zephyr/m1')).toBe('');
+  // Deleting the branch drops the base recorded for it.
+  expect(() => git('config', '--get-regexp', 'zephyrbase')).toThrow();
 
   const clash = path.join(repo, '.zephyr', 'worktrees', 'm2');
   await writeFile(path.join(repo, 'Cargo.lock'), '');
@@ -1124,6 +1171,39 @@ describe('agent:send', () => {
       await send(s, 'i1', 'c', { model: 'opus' }, [], 'sid');
       expect(sdk.query).toHaveBeenCalledTimes(2);
       expect(sdk.query.mock.lastCall![0].options.resume).toBe('sid');
+    });
+
+    it('asks before quitting stops running agents, and stops them all if the user agrees', async () => {
+      const { confirmStopAgents } = await import('./agent');
+      const { dialog } = await import('electron');
+      const ask = vi.fn(() => 1);
+      dialog.showMessageBoxSync = ask as never;
+      const win = {} as never;
+      const s = sender();
+      await send(s, 'q1', 'a');
+      const idle = lastQuery();
+      state(idle, 'idle');
+      await flush();
+      await send(s, 'q2', 'b');
+      const running = lastQuery();
+
+      expect(confirmStopAgents(win, 'Quit')).toBe(false);
+      expect(ask).toHaveBeenCalledWith(
+        win,
+        expect.objectContaining({
+          message: '1 agent is still running',
+          buttons: ['Quit', 'Cancel'],
+        }),
+      );
+      expect(running.close).not.toHaveBeenCalled();
+
+      ask.mockReturnValue(0);
+      expect(confirmStopAgents(win, 'Quit')).toBe(true);
+      expect(running.close).toHaveBeenCalled();
+      expect(idle.close).toHaveBeenCalled();
+      ask.mockClear();
+      expect(confirmStopAgents(win, 'Quit')).toBe(true);
+      expect(ask).not.toHaveBeenCalled();
     });
 
     it('never closes a running session or one waiting on permission', async () => {

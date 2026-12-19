@@ -3,6 +3,7 @@ import path from 'node:path';
 import started from 'electron-squirrel-startup';
 import {
   closeSpare,
+  confirmStopAgents,
   loadCatalog,
   prewarmSpare,
   registerAgentIpc,
@@ -10,6 +11,7 @@ import {
 import { registerBacklogIpc } from './backlog';
 import { registerTerminalIpc } from './terminal';
 import { registerUpdateIpc } from './update';
+import { registerWorktreeIpc } from './worktree';
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
@@ -29,6 +31,10 @@ const createWindow = () => {
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
     },
+  });
+
+  mainWindow.on('close', (event) => {
+    if (!confirmStopAgents(mainWindow, 'Quit')) event.preventDefault();
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -75,6 +81,7 @@ app.whenReady().then(() => {
   registerBacklogIpc();
   registerUpdateIpc();
   registerTerminalIpc();
+  registerWorktreeIpc();
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

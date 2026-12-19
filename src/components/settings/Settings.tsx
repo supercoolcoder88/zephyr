@@ -1,6 +1,11 @@
 import { X } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { Permission, UpdateStatus, UsageWindow } from '../../agent-types';
+import type {
+  Leftover,
+  Permission,
+  UpdateStatus,
+  UsageWindow,
+} from '../../agent-types';
 import { read, write } from '../../storage';
 import Button from '../ui/Button';
 import useDismiss from '../ui/useDismiss';
@@ -10,6 +15,8 @@ interface Props {
   onPermission(permission: Permission): void;
   update: UpdateStatus;
   workspace: string;
+  // Worktrees the workspace's threads run in, never swept.
+  inUse: string[];
   onClose(): void;
 }
 
@@ -100,6 +107,7 @@ export default function Settings({
   onPermission,
   update,
   workspace,
+  inUse,
   onClose,
 }: Props) {
   const [section, setSection] =
@@ -110,6 +118,9 @@ export default function Settings({
     read('setup', {}),
   );
   const [detected, setDetected] = useState<string | null>(null);
+  const [leftovers, setLeftovers] = useState<Leftover[]>([]);
+  const [removing, setRemoving] = useState<string>();
+  const [leftoverError, setLeftoverError] = useState<string>();
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState(update.error);
   const [usage, setUsage] = useState<
@@ -144,6 +155,14 @@ export default function Settings({
   useEffect(() => {
     window.agent.setupCommand(workspace).then(setDetected, () => undefined);
   }, [workspace]);
+
+  const sweep = () =>
+    window.agent
+      .sweepWorktrees(workspace, inUse)
+      .then(setLeftovers, (err) => setLeftoverError(String(err)));
+  useEffect(() => {
+    if (section === 'Workspace') sweep();
+  }, [section, workspace]);
 
   function pickTheme(next: string) {
     document.documentElement.dataset.theme = next;
@@ -251,6 +270,29 @@ export default function Settings({
                 />
               </Row>
             )}
+            {section === 'Workspace' && leftoverError && (
+              <p role="alert" className="py-3 text-sm break-words text-alert">
+                {leftoverError}
+              </p>
+            )}
+            {section === 'Workspace' &&
+              leftovers.map((l) => (
+                <Row key={l.branch} name={l.branch} hint={l.reason}>
+                  <Button
+                    variant="destructive"
+                    onMouseLeave={() => setRemoving(undefined)}
+                    onClick={() => {
+                      if (removing !== l.branch) return setRemoving(l.branch);
+                      setLeftoverError(undefined);
+                      window.agent
+                        .removeWorktree(workspace, l, true)
+                        .then(sweep, (err) => setLeftoverError(String(err)));
+                    }}
+                  >
+                    {removing === l.branch ? '[ CONFIRM ]' : '[ DELETE ]'}
+                  </Button>
+                </Row>
+              ))}
             {section === 'Usage' &&
               (usage === undefined || usage === 'loading' ? (
                 <p className="py-3 text-sm text-mute">Loading</p>

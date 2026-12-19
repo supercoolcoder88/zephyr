@@ -37,8 +37,9 @@ interface Props {
   activeId: string;
   onSelect(id: string): void;
   onNew(cwd?: string): void;
-  onDelete(id: string): void;
+  onDelete(id: string, discard?: boolean): void;
   error?: string;
+  discardId?: string;
   permission: Permission;
   onPermission(permission: Permission): void;
 }
@@ -69,6 +70,7 @@ export default function Sidebar({
   onNew,
   onDelete,
   error,
+  discardId,
   permission,
   onPermission,
 }: Props) {
@@ -129,6 +131,7 @@ export default function Sidebar({
       thread={thread}
       active={thread.id === activeId}
       confirming={confirmId === thread.id}
+      discarding={discardId === thread.id}
       isPinned={thread.id in pinned}
       isArchived={isArchived}
       onSelect={onSelect}
@@ -237,6 +240,9 @@ export default function Sidebar({
           onPermission={onPermission}
           update={update}
           workspace={workspace}
+          inUse={[...current, ...archived].flatMap((t) =>
+            t.cwd === workspace && t.worktree ? [t.worktree] : [],
+          )}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -248,12 +254,14 @@ interface RowProps {
   thread: Thread;
   active: boolean;
   confirming: boolean;
+  // Its last delete was refused for unmerged work, so confirming discards it.
+  discarding: boolean;
   isPinned: boolean;
   isArchived: boolean;
   onSelect(id: string): void;
   onPin(id: string, value: boolean): void;
   onArchive(id: string, value: boolean): void;
-  onDelete(id: string): void;
+  onDelete(id: string, discard?: boolean): void;
   onConfirm(id: string | undefined): void;
 }
 
@@ -262,6 +270,7 @@ const Row = memo(function Row({
   thread,
   active,
   confirming,
+  discarding,
   isPinned,
   isArchived,
   onSelect,
@@ -354,11 +363,19 @@ const Row = memo(function Row({
             type="button"
             aria-label={confirming ? undefined : 'Delete'}
             onClick={() =>
-              confirming ? onDelete(thread.id) : onConfirm(thread.id)
+              confirming
+                ? onDelete(thread.id, discarding)
+                : onConfirm(thread.id)
             }
             className="grid h-5 min-w-5 place-items-center text-2xs tracking-widest transition-colors duration-150 ease-mech hover:text-alert"
           >
-            {confirming ? '[ CONFIRM ]' : <X {...icon} />}
+            {!confirming ? (
+              <X {...icon} />
+            ) : discarding ? (
+              '[ DISCARD ]'
+            ) : (
+              '[ CONFIRM ]'
+            )}
           </button>
         </span>
       )}

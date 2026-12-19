@@ -10,6 +10,21 @@ export interface Hunk {
   lines: string[];
 }
 
+// One file of a worktree's diff against the commit it forked from.
+export interface FileChange {
+  path: string;
+  status: 'added' | 'deleted' | 'modified';
+  binary: boolean;
+  hunks: Hunk[];
+}
+
+// A Zephyr worktree or branch no thread uses that still holds work.
+export interface Leftover {
+  branch: string;
+  worktree?: string;
+  reason: string;
+}
+
 // Subthread events are keyed by the tool_use id of the call that spawned the subagent.
 export type AgentEvent =
   | { type: 'session'; sessionId: string }
@@ -156,7 +171,11 @@ export interface AgentApi {
   // Null when plan rate limits don't apply, e.g. API key auth.
   usage(): Promise<UsageWindow[] | null>;
   onEvent(listener: (runId: string, event: AgentEvent) => void): () => void;
-  listThreads(cwd: string): Promise<ThreadRow[]>;
+  // Also lists merged threads, whose worktrees are gone, from their session id and old worktree folder.
+  listThreads(
+    cwd: string,
+    merged?: Record<string, string>,
+  ): Promise<ThreadRow[]>;
   // Null when the session's file is gone.
   threadInfo(
     sessionId: string,
@@ -164,15 +183,17 @@ export interface AgentApi {
     worktree?: string,
   ): Promise<ThreadRow | null>;
   loadThread(sessionId: string, cwd: string): Promise<ThreadItem[]>;
-  // Also removes the thread's worktree when Zephyr created it.
+  // Also removes the thread's worktree and branch when Zephyr created them; unless discarding,
+  // refuses with an "unmerged work" error when that would lose uncommitted changes or commits.
   deleteThread(
     sessionId: string,
     cwd: string,
     worktree?: string,
+    discard?: boolean,
   ): Promise<void>;
   // Null outside a git repo.
   branch(cwd: string): Promise<string | null>;
-  // A new worktree and branch for one thread, off the workspace's current HEAD,
+  // A new worktree and branch for one thread, off the workspace's current HEAD, whose branch it records,
   // set up with the given command or the one detected from its lockfile.
   createWorktree(
     cwd: string,
@@ -185,8 +206,26 @@ export interface AgentApi {
   }>;
   // The setup command detected from the workspace's lockfile.
   setupCommand(cwd: string): Promise<string | null>;
-  // Squash merges the worktree into the workspace's branch, then removes the worktree and its branch.
+  // Squash merges the worktree into the branch it was made from, which must be checked out, then removes the worktree and its branch.
   mergeWorktree(cwd: string, worktree: string, message: string): Promise<void>;
+  // Everything a merge would land: committed, uncommitted and untracked changes since the worktree forked.
+  changes(cwd: string, worktree: string): Promise<FileChange[]>;
+  // Puts one file, relative to the worktree, back to how it was where the worktree forked.
+  discardFile(cwd: string, worktree: string, file: string): Promise<void>;
+  // Runs the command in a login shell in the worktree; output is the end of a failure's.
+  runTests(
+    cwd: string,
+    worktree: string,
+    command: string,
+  ): Promise<{ ok: boolean; output: string }>;
+  // Removes a worktree or branch like deleteThread does, for drafts and leftovers.
+  removeWorktree(
+    cwd: string,
+    target: { worktree?: string; branch?: string },
+    discard: boolean,
+  ): Promise<void>;
+  // Removes Zephyr worktrees and zephyr/* branches no thread uses that hold no work, and lists the rest.
+  sweepWorktrees(cwd: string, inUse: string[]): Promise<Leftover[]>;
 }
 
 // A `- [ ]` line of the project's .zephyr/backlog.md; line is its 0-based index there.
@@ -223,7 +262,7 @@ export interface UpdateStatus {
 
 export interface UpdateApi {
   check(): Promise<UpdateStatus>;
-  // Quits, installs the update and relaunches into workspace; resolves to an error if the pull fails.
+  // Quits, installs the update and relaunches into workspace; resolves to an error if the pull fails or the user keeps running agents.
   install(workspace: string): Promise<string | undefined>;
 }
 

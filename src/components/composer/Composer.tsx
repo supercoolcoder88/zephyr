@@ -63,7 +63,7 @@ interface Props {
   locked: boolean;
   onIsolate(isolated: boolean): void;
   // Offered once a worktree thread is idle.
-  onMerge?: () => void;
+  onReview?: () => void;
   running: boolean;
   history: string[];
   prompt: string;
@@ -80,7 +80,7 @@ export default memo(function Composer({
   isolated,
   locked,
   onIsolate,
-  onMerge,
+  onReview,
   running,
   history,
   prompt,
@@ -471,7 +471,7 @@ export default memo(function Composer({
               isolated={isolated}
               locked={locked}
               onIsolate={onIsolate}
-              onMerge={onMerge}
+              onReview={onReview}
             />
             <ModelPicker models={models} choice={choice} onChoose={choose} />
           </div>

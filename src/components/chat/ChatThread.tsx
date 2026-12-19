@@ -19,7 +19,9 @@ import type {
   ThreadItem,
 } from '../../agent-types';
 import { stateDot, type Thread } from '../../thread';
-import Composer from '../composer/Composer';
+import Composer, { DEFAULT_MODEL } from '../composer/Composer';
+import ChangesDialog from '../review/ChangesDialog';
+import { read } from '../../storage';
 import Item, { Diff, editTools, Questions, summarize } from './Item';
 import SubthreadDialog from './SubthreadDialog';
 import Button from '../ui/Button';
@@ -37,7 +39,7 @@ interface Props {
   onCancel(): void;
   onPrompt(text: string): void;
   onIsolate(isolated: boolean): void;
-  onMerge(): void;
+  onMerge(message: string): void;
   onResolve(): void;
   onImages(update: (images: Image[]) => Image[]): void;
   onAnswer(id: string, allow: boolean, answers?: Record<string, string>): void;
@@ -63,6 +65,9 @@ export default function ChatThread({
   // Follow new output only while the user is at the bottom.
   const pinned = useRef(true);
   const [viewing, setViewing] = useState<string>();
+  const [reviewing, setReviewing] = useState(false);
+  // Stable, so the memoised composer doesn't re-render with the transcript.
+  const review = useCallback(() => setReviewing(true), []);
   const closeSubthread = useCallback(() => setViewing(undefined), []);
   const [quote, setQuote] = useState<{ text: string; rect: DOMRect }>();
   const items = thread.items ?? [];
@@ -167,7 +172,7 @@ export default function ChatThread({
         />
       </div>
 
-      {quote && (
+      {quote && !thread.merged && (
         <Button
           variant="primary"
           size="icon"
@@ -196,22 +201,41 @@ export default function ChatThread({
         <SubthreadDialog subthread={viewed} onClose={closeSubthread} />
       )}
 
-      <Composer
-        cwd={thread.worktree ?? thread.cwd}
-        isolated={!!thread.isolated}
-        locked={!thread.draft || items.length > 0}
-        onIsolate={onIsolate}
-        onMerge={thread.worktree && !running ? onMerge : undefined}
-        running={running}
-        history={history}
-        prompt={prompt}
-        onPrompt={onPrompt}
-        images={thread.images ?? noImages}
-        onImages={onImages}
-        onSend={send}
-        onCancel={onCancel}
-        composer={composer}
-      />
+      {reviewing && thread.worktree && !thread.merged && (
+        <ChangesDialog
+          cwd={thread.cwd}
+          worktree={thread.worktree}
+          title={thread.commit ?? thread.title}
+          running={running}
+          onComment={(text) => send(text, [], read('model', DEFAULT_MODEL))}
+          onMerge={onMerge}
+          onClose={() => setReviewing(false)}
+        />
+      )}
+
+      {thread.merged ? (
+        // Its worktree is gone, so there's nowhere left to run.
+        <p className="shrink-0 border-t border-line bg-panel p-4 text-2xs tracking-widest text-mute">
+          [ MERGED ]
+        </p>
+      ) : (
+        <Composer
+          cwd={thread.worktree ?? thread.cwd}
+          isolated={!!thread.isolated}
+          locked={!thread.draft || items.length > 0}
+          onIsolate={onIsolate}
+          onReview={thread.worktree ? review : undefined}
+          running={running}
+          history={history}
+          prompt={prompt}
+          onPrompt={onPrompt}
+          images={thread.images ?? noImages}
+          onImages={onImages}
+          onSend={send}
+          onCancel={onCancel}
+          composer={composer}
+        />
+      )}
     </section>
   );
 }

@@ -1,9 +1,10 @@
-import { app, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { confirmStopAgents } from './agent';
 import type { UpdateStatus } from './agent-types';
 
 // The `zephyr` launcher from install.sh points these at the clone and the commit it was built from.
@@ -69,7 +70,7 @@ export function registerUpdateIpc() {
   });
 
   // Pulls here so a failure can be shown; install.sh refuses while zephyr runs, so a detached shell waits for every zephyr process to exit.
-  ipcMain.handle('update:install', async (_e, workspace: string) => {
+  ipcMain.handle('update:install', async (event, workspace: string) => {
     try {
       if ((await upstream()) && (await git('rev-list', 'HEAD..@{u}'))) {
         // Drops edits from earlier SDK updates so they can't block the pull.
@@ -80,6 +81,9 @@ export function registerUpdateIpc() {
     } catch (e) {
       return (e as { stderr?: string }).stderr?.trim() || String(e);
     }
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (window && !confirmStopAgents(window, 'Update'))
+      return 'Update cancelled so running agents can finish.';
     spawn(
       'bash',
       [
